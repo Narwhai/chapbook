@@ -79,3 +79,19 @@ fn arbitrary_bytes_do_not_panic() {
     let garbage: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
     let _ = parse_xhtml(&garbage, "junk.bin");
 }
+
+/// XHTML the way real books ship it: an HTML parser drops the slash, so an
+/// empty `<title/>` would swallow the chapter and `<a id/>` make it all a link.
+#[test]
+fn self_closing_tags_are_whole_elements() {
+    let doc = parse_xhtml(
+        br#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title/><script src="x.js"/></head>
+<body><p><a id="page1"/>One<span class="a > b" title='/'/> two<br/>three</p>
+<!-- <p/> --><div/><p>Four <svg><g/><path d="M0 0"/></svg>five</p></body></html>"#,
+        "ch.xhtml",
+    )
+    .unwrap();
+    assert_eq!(extract_text(&doc), "One two\nthree\nFour five\n");
+    let anchor = doc.element_by_id("page1").expect("the anchor");
+    assert!(doc.node(anchor).children.is_empty(), "nothing is inside it");
+}

@@ -20,15 +20,18 @@ use super::tree::{Document, ElementData, Node, NodeData, NodeId};
 /// `base_path` is the document's own container-root path within its EPUB,
 /// kept for resolving relative hrefs later. Parsing is lenient (HTML parsing
 /// algorithm): real-world EPUBs contain named entities, unclosed tags, and
-/// other HTML-isms that a strict XML parse would reject. Bytes are decoded as
-/// UTF-8 (lossily); non-UTF-8 EPUBs are rare enough to punt on.
+/// other HTML-isms that a strict XML parse would reject. The one XML rule HTML
+/// contradicts, `<title/>` being a whole element, is settled first by
+/// [`expand_self_closing`]. Bytes are decoded as UTF-8 (lossily); non-UTF-8
+/// EPUBs are rare enough to punt on.
 pub fn parse_xhtml(bytes: &[u8], base_path: &str) -> Result<Document> {
+    let bytes = expand_self_closing(bytes);
     let sink = Sink {
         doc: RefCell::new(Document::new(base_path.to_string())),
     };
     let mut document = parse_document(sink, ParseOpts::default())
         .from_utf8()
-        .one(bytes);
+        .one(&bytes[..]);
     // MathML gets no layout from stylo; capture each <math> source for the
     // native renderer, then rewrite the subtree into its EPUB altimg/alttext
     // fallback before anything walks the tree — the fallback tree is the
@@ -42,6 +45,97 @@ pub fn parse_xhtml(bytes: &[u8], base_path: &str) -> Result<Document> {
     // becomes a self-sufficient handle for the stylo traits.
     document.seal();
     Ok(document)
+}
+
+/// Rewrites XML's `<title/>` as `<title></title>` ahead of the HTML parser,
+/// which ignores the slash and leaves the element open. Left alone, an empty
+/// `<title/>` swallows the whole chapter as title text, and `<a id="p1"/>`
+/// turns the rest of it into a link.
+///
+/// Void elements (`<br/>`) already mean the same in both, and html5ever
+/// honours the slash inside `<svg>` and `<math>`, so those pass through, as do
+/// comments and CDATA sections. Borrows when there is nothing to rewrite.
+fn expand_self_closing(bytes: &[u8]) -> Cow<'_, [u8]> {
+    const VOID: [&[u8]; 14] = [
+        b"area", b"base", b"br", b"col", b"embed", b"hr", b"img", b"input", b"link", b"meta",
+        b"param", b"source", b"track", b"wbr",
+    ];
+    let mut out: Vec<u8> = Vec::new();
+    // Everything before `copied` is in `out`.
+    let (mut copied, mut at, mut foreign_depth) = (0, 0, 0usize);
+    while let Some(open) = find(bytes, at, b"<") {
+        let skip_to = [(&b"<!--"[..], &b"-->"[..]), (b"<![CDATA[", b"]]>")]
+            .into_iter()
+            .find(|(start, _)| bytes[open..].starts_with(start))
+            .map(|(_, end)| find(bytes, open, end).map_or(bytes.len(), |i| i + end.len()));
+        if let Some(end) = skip_to {
+            at = end;
+            continue;
+        }
+        let closing = bytes.get(open + 1) == Some(&b'/');
+        let name_at = open + 1 + usize::from(closing);
+        let name_len = bytes[name_at..]
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_'))
+            .count();
+        if name_len == 0 {
+            // A bare `<`, a doctype or a processing instruction.
+            at = open + 1;
+            continue;
+        }
+        let Some(end) = tag_end(bytes, name_at + name_len) else {
+            break;
+        };
+        let name = &bytes[name_at..name_at + name_len];
+        let self_closing = bytes[end - 1] == b'/';
+        if name.eq_ignore_ascii_case(b"svg") || name.eq_ignore_ascii_case(b"math") {
+            if closing {
+                foreign_depth = foreign_depth.saturating_sub(1);
+            } else if !self_closing {
+                foreign_depth += 1;
+            }
+        } else if self_closing
+            && !closing
+            && foreign_depth == 0
+            && !VOID.iter().any(|v| name.eq_ignore_ascii_case(v))
+        {
+            out.extend_from_slice(&bytes[copied..end - 1]);
+            out.extend_from_slice(b"></");
+            out.extend_from_slice(name);
+            out.push(b'>');
+            copied = end + 1;
+        }
+        at = end + 1;
+    }
+    if copied == 0 {
+        return Cow::Borrowed(bytes);
+    }
+    out.extend_from_slice(&bytes[copied..]);
+    Cow::Owned(out)
+}
+
+/// Where `needle` next starts, at or after `from`.
+fn find(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    bytes
+        .get(from..)?
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|i| from + i)
+}
+
+/// The `>` that ends a tag, skipping any inside a quoted attribute value.
+fn tag_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut quote = None;
+    for (i, &b) in bytes.iter().enumerate().skip(from) {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'>' => return Some(i),
+            None if matches!(b, b'"' | b'\'') => quote = Some(b),
+            None => {}
+        }
+    }
+    None
 }
 
 struct Sink {

@@ -618,7 +618,7 @@ fn a_refused_edit_that_already_agrees_writes_nothing() {
                 {"type": "TextQuoteSelector", "exact": "", "prefix": "the harbour was ",
                  "suffix": "quiet that morning"},
                 {"type": "TextPositionSelector", "start": 10, "end": 10,
-                 "chapbook:locatorVersion": 2},
+                 "chapbook:locatorVersion": LOCATOR_VERSION},
                 {"type": "ProgressSelector", "value": 0.1}
             ]
         }
@@ -1262,7 +1262,7 @@ fn their_edit_of_abc(text: Option<&str>, color: Option<&str>) -> String {
                 {"type": "TextQuoteSelector", "exact": "", "prefix": "the harbour was ",
                  "suffix": "quiet that morning"},
                 {"type": "TextPositionSelector", "start": 10, "end": 10,
-                 "chapbook:locatorVersion": 2},
+                 "chapbook:locatorVersion": LOCATOR_VERSION},
                 {"type": "ProgressSelector", "value": 0.1}
             ]
         }

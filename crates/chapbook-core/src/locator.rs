@@ -6,7 +6,7 @@
 //! carries the layered [`LayeredLocator`] record and is resolved through a
 //! fallback chain that degrades to "right page-ish", never "gone".
 //!
-//! # Normative: the locator text and `char_offset` (version 2)
+//! # Normative: the locator text and `char_offset` (version 3)
 //!
 //! `char_offset` indexes into the **locator text** of a spine item, produced
 //! by `chapbook_layout::dom::locator_text`:
@@ -19,7 +19,8 @@
 //!   `<math altimg>` becomes an `<img>` (contributing no text),
 //!   `<math alttext>` contributes exactly the alttext, and a `<math>` with
 //!   neither contributes its token text minus `annotation`/`annotation-xml`
-//!   subtrees.
+//!   subtrees. A self-closing tag is a whole, empty element, as XML has it
+//!   (version 3): text after `<title/>` or `<script/>` counts.
 //! - **Excluded:** entire subtrees of `head`, `script`, `style`, and
 //!   `template` elements. Generated (`::before`/`::after`) content, `alt`
 //!   text, and markup never count.
@@ -78,7 +79,7 @@
 ///
 /// History: 1 → 2 added the MathML altimg/alttext fallback rewrite to the
 /// post-parse tree.
-pub const LOCATOR_VERSION: u32 = 2;
+pub const LOCATOR_VERSION: u32 = 3;
 
 /// Number of context characters captured on each side of a position for the
 /// [`Quote`] layer.
