@@ -7,13 +7,15 @@
 //! differs from the font's internal family name (the common case in the
 //! wild), pushes an aliased `FaceInfo` so `font-family: "X"` matches.
 
+use std::collections::HashSet;
+
 use cosmic_text::{fontdb, FontSystem};
 use cssparser::{AtRuleParser, ParserState, QualifiedRuleParser, RuleBodyParser, Token};
 
 /// One `@font-face` rule: the CSS family it declares and its source urls
 /// (raw, unresolved — resolve against `base`, the declaring stylesheet's
 /// container path).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FontFace {
     pub family: String,
     /// Source urls in declaration order; try until one loads.
@@ -36,6 +38,28 @@ pub fn extract_font_faces(sources: &[(String, String)]) -> Vec<FontFace> {
         for _ in cssparser::StyleSheetParser::new(&mut parser, &mut rule_parser) {}
     }
     faces
+}
+
+/// Register each of `faces` not in `registered` yet, taking the first of its
+/// sources that `load` finds and fontdb accepts. A family usually has a rule
+/// per weight and style, so what's remembered is the rule, not its family.
+pub fn register_font_faces(
+    fonts: &mut FontSystem,
+    faces: Vec<FontFace>,
+    registered: &mut HashSet<FontFace>,
+    mut load: impl FnMut(&FontFace, &str) -> Option<Vec<u8>>,
+) {
+    for face in faces {
+        if registered.contains(&face) {
+            continue;
+        }
+        for src in &face.sources {
+            if load(&face, src).is_some_and(|data| register_font(fonts, &face.family, data)) {
+                break;
+            }
+        }
+        registered.insert(face);
+    }
 }
 
 /// Load font bytes under a CSS family name. Returns `false` when fontdb
@@ -270,6 +294,48 @@ mod tests {
             .faces()
             .any(|f| f.families.iter().any(|(n, _)| n == "Totally Custom Family"));
         assert!(found, "alias family must be queryable");
+    }
+
+    #[test]
+    fn a_family_keeps_a_face_per_weight_and_style() {
+        use cosmic_text::fontdb::{self, Style, Weight};
+        let css = r#"
+            @font-face { font-family: "Book Face"; font-style: italic; src: url(CrimsonText-Italic.ttf); }
+            @font-face { font-family: "Book Face"; src: url(missing.ttf), url(CrimsonText-Regular.ttf); }
+            @font-face { font-family: "Book Face"; font-weight: bold; src: url(CrimsonText-Bold.ttf); }
+        "#;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fonts");
+        let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), fontdb::Database::new());
+        let mut registered = HashSet::new();
+        let mut loads = Vec::new();
+        // Every chapter names the same stylesheet.
+        for _chapter in 0..2 {
+            let faces = extract_font_faces(&[(css.to_string(), "style.css".to_string())]);
+            register_font_faces(&mut fonts, faces, &mut registered, |_, src| {
+                loads.push(src.to_string());
+                std::fs::read(dir.join(src)).ok()
+            });
+        }
+        assert_eq!(loads.len(), 4, "each rule is loaded once: {loads:?}");
+        let matched = |weight, style| {
+            let id = fonts.db().query(&fontdb::Query {
+                families: &[fontdb::Family::Name("Book Face")],
+                weight,
+                style,
+                ..Default::default()
+            });
+            let face = fonts.db().face(id.expect("a face")).unwrap();
+            (face.weight, face.style)
+        };
+        for want in [
+            (Weight::NORMAL, Style::Normal),
+            (Weight::NORMAL, Style::Italic),
+            (Weight::BOLD, Style::Normal),
+        ] {
+            let (weight, style) = matched(want.0, want.1);
+            assert_eq!(style, want.1);
+            assert_eq!(weight >= Weight::SEMIBOLD, want.0 == Weight::BOLD);
+        }
     }
 
     #[test]

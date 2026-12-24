@@ -73,9 +73,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut renderer = chapbook_render_tinyskia::Renderer::new();
     let (mut chapters, mut pages, mut bytes_total) = (0u32, 0usize, 0usize);
-    // Session keeps this set and registers each @font-face family once per
+    // Session keeps this set and registers each @font-face rule once per
     // book; a harness without it measures work the real reader never does.
-    let mut registered: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut registered = std::collections::HashSet::new();
 
     for spine in 0..book.spine().len().min(want) {
         let href = match book.spine_item(spine) {
@@ -120,18 +120,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
 
         let mut images = assets.time(|| {
-            for face in chapbook_layout::extract_font_faces(&css) {
-                if !registered.insert(face.family.clone()) {
-                    continue;
-                }
-                for src in &face.sources {
-                    if let Ok(res) = book.resource(&face.base, src) {
-                        if chapbook_layout::register_font(&mut fonts, &face.family, res.data) {
-                            break;
-                        }
-                    }
-                }
-            }
+            chapbook_layout::register_font_faces(
+                &mut fonts,
+                chapbook_layout::extract_font_faces(&css),
+                &mut registered,
+                |face, src| book.resource(&face.base, src).ok().map(|r| r.data),
+            );
             chapbook_layout::collect_images(&doc, Some(&fonts), |h| {
                 book.resource(&href, h).ok().map(|r| r.data)
             })

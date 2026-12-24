@@ -49,7 +49,7 @@ pub use fonts::build_font_system;
 #[cfg(feature = "mathml")]
 pub use fonts::MATH_FONT_FAMILY;
 pub use fragmentation::{BreakRule, FragRules, FragStyle};
-pub use webfonts::{extract_font_faces, register_font, FontFace};
+pub use webfonts::{extract_font_faces, register_font, register_font_faces, FontFace};
 
 /// The paginated result of laying out one spine item.
 pub struct ChapterLayout {

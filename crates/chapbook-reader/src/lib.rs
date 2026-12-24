@@ -242,7 +242,7 @@ pub struct Session {
     /// monotonic, cheap, and it cannot go backwards when the host's
     /// clock does.
     use_clock: u64,
-    registered_fonts: HashSet<String>,
+    registered_fonts: HashSet<chapbook_layout::FontFace>,
     spine: usize,
     page: usize,
     /// Restored char offset, turned into a page once the unit lays out.

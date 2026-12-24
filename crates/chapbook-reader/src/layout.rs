@@ -259,18 +259,12 @@ impl Session {
             })
             .collect();
 
-        for face in chapbook_layout::extract_font_faces(&css) {
-            if !self.registered_fonts.insert(face.family.clone()) {
-                continue;
-            }
-            for src in &face.sources {
-                if let Ok(res) = epub.resource(&face.base, src) {
-                    if chapbook_layout::register_font(&mut self.fonts, &face.family, res.data) {
-                        break;
-                    }
-                }
-            }
-        }
+        chapbook_layout::register_font_faces(
+            &mut self.fonts,
+            chapbook_layout::extract_font_faces(&css),
+            &mut self.registered_fonts,
+            |face, src| epub.resource(&face.base, src).ok().map(|r| r.data),
+        );
         let mut images = chapbook_layout::collect_images(&doc, Some(&self.fonts), |img_href| {
             epub.resource(&href, img_href).ok().map(|r| r.data)
         });
