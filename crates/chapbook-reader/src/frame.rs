@@ -210,6 +210,16 @@ impl Session {
                     .unwrap_or(highlight_color),
             })
             .collect();
+        selections.extend(
+            self.marks
+                .iter()
+                .filter(|m| m.spine == spine)
+                .map(|m| Selection {
+                    start: m.start,
+                    end: m.end,
+                    color: m.color,
+                }),
+        );
         if let Some((start, end)) = self.selected_range() {
             selections.push(Selection {
                 start,

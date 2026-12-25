@@ -31,6 +31,7 @@ mod annotations;
 mod cache;
 pub mod conformance;
 mod frame;
+mod host;
 mod layout;
 #[cfg(feature = "_image-book")]
 mod loader;
@@ -81,6 +82,7 @@ pub use chapbook_opds::http::{Body, HttpClient, HttpError, HttpRequest, HttpResp
 // with the engine it drives.
 #[cfg(feature = "opds")]
 pub use chapbook_opds;
+pub use host::Mark;
 pub use open::open_publication;
 
 /// Waker slot shared with the loader thread; the shell installs its wakeup
@@ -300,6 +302,8 @@ pub struct Session {
     /// Handed out for units with no images of their own, so
     /// [`Session::image_store`] can return a reference either way.
     empty_images: ImageStore,
+    /// What a host with its own library has marked, by unit.
+    marks: Vec<Mark>,
     /// What has changed since the last frame was taken.
     pending: FrameIntent,
     pending_damage: PendingDamage,
@@ -316,7 +320,6 @@ pub struct Session {
     /// Position capture needs the whole spine's counts, and without this
     /// every save re-inflated and re-parsed every chapter — on a callback
     /// (`suspend`) with a documented time budget.
-    #[cfg(feature = "library")]
     char_counts: std::cell::OnceCell<Vec<u64>>,
     /// The most recently extracted unit locator text. One entry, replaced
     /// on a different unit: selection, capture, search, and highlight

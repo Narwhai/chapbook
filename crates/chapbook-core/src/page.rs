@@ -35,6 +35,15 @@ pub enum Theme {
     Light,
     Sepia,
     Dark,
+    /// The host's own colors, for a page that belongs to the app around it.
+    /// A dark one overrides the publisher's colors as `Dark` does; a light
+    /// one only sets the defaults, as `Sepia` does.
+    Own {
+        background: Rgba,
+        foreground: Rgba,
+        link: Rgba,
+        dark: bool,
+    },
 }
 
 impl Theme {
@@ -44,6 +53,7 @@ impl Theme {
             Theme::Light => Rgba::WHITE,
             Theme::Sepia => Rgba::new(246, 240, 226, 255),
             Theme::Dark => Rgba::new(18, 18, 18, 255),
+            Theme::Own { background, .. } => background,
         }
     }
 
@@ -53,6 +63,7 @@ impl Theme {
             Theme::Light => Rgba::new(0, 0, 0, 255),
             Theme::Sepia => Rgba::new(91, 70, 54, 255),
             Theme::Dark => Rgba::new(220, 220, 220, 255),
+            Theme::Own { foreground, .. } => foreground,
         }
     }
 
@@ -62,6 +73,7 @@ impl Theme {
             Theme::Light => Rgba::new(0, 0, 238, 255),
             Theme::Sepia => Rgba::new(139, 90, 43, 255),
             Theme::Dark => Rgba::new(138, 180, 248, 255),
+            Theme::Own { link, .. } => link,
         }
     }
 
@@ -71,6 +83,7 @@ impl Theme {
             Theme::Light => Rgba::new(66, 133, 244, 90),
             Theme::Sepia => Rgba::new(139, 90, 43, 70),
             Theme::Dark => Rgba::new(100, 140, 220, 110),
+            Theme::Own { link, .. } => Rgba { a: 80, ..link },
         }
     }
 
@@ -82,12 +95,13 @@ impl Theme {
             Theme::Light => Rgba::new(255, 214, 0, 90),
             Theme::Sepia => Rgba::new(214, 158, 46, 85),
             Theme::Dark => Rgba::new(200, 160, 40, 85),
+            Theme::Own { .. } => Rgba::new(214, 170, 30, 90),
         }
     }
 
     /// Whether media queries should see `prefers-color-scheme: dark`.
     pub fn is_dark(self) -> bool {
-        matches!(self, Theme::Dark)
+        matches!(self, Theme::Dark | Theme::Own { dark: true, .. })
     }
 
     /// Next theme in the viewer's cycle order.
@@ -95,7 +109,7 @@ impl Theme {
         match self {
             Theme::Light => Theme::Sepia,
             Theme::Sepia => Theme::Dark,
-            Theme::Dark => Theme::Light,
+            Theme::Dark | Theme::Own { .. } => Theme::Light,
         }
     }
 
@@ -104,6 +118,7 @@ impl Theme {
             Theme::Light => "light",
             Theme::Sepia => "sepia",
             Theme::Dark => "dark",
+            Theme::Own { .. } => "own",
         }
     }
 
@@ -226,6 +241,10 @@ pub struct ReadingSettings {
     pub base_font_px: f32,
     /// Unitless line-height multiplier applied as the UA default.
     pub line_height: f32,
+    /// `line_height` goes over what the publisher says for running text.
+    pub force_line_height: bool,
+    /// Hyphenate where the publisher doesn't say either way.
+    pub hyphenate: bool,
     /// Justify body text where the publisher didn't specify alignment.
     pub justify: bool,
     /// Honor publisher (author-origin) stylesheets; off = UA + user sheets only.
@@ -256,6 +275,8 @@ impl Default for ReadingSettings {
         ReadingSettings {
             base_font_px: 18.0,
             line_height: 1.5,
+            force_line_height: false,
+            hyphenate: false,
             justify: false,
             publisher_styles: true,
             font_family: None,
@@ -271,6 +292,8 @@ impl ReadingSettings {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.base_font_px.to_bits().hash(&mut h);
         self.line_height.to_bits().hash(&mut h);
+        self.force_line_height.hash(&mut h);
+        self.hyphenate.hash(&mut h);
         self.justify.hash(&mut h);
         self.publisher_styles.hash(&mut h);
         self.font_family.hash(&mut h);

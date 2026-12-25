@@ -96,6 +96,15 @@ impl StyleEngine {
             // publisher declarations is per-theme (see `theme_css`).
             engine.append_sheet(&css, Origin::User);
         }
+        if settings.force_line_height {
+            // Running text only: a heading or a dropped initial has the
+            // height it needs.
+            let css = format!(
+                "p, li, dd, dt, blockquote, td, div {{ line-height: {} !important; }}\n",
+                settings.line_height
+            );
+            engine.append_sheet(&css, Origin::User);
+        }
         if let Some(css) = font_family_css(settings) {
             engine.append_sheet(&css, Origin::User);
         }
@@ -206,7 +215,7 @@ fn theme_css(theme: chapbook_core::Theme) -> Option<String> {
     let (fg, link) = (hex(theme.foreground()), hex(theme.link()));
     match theme {
         Theme::Light => None,
-        Theme::Sepia => Some(format!(
+        Theme::Sepia | Theme::Own { dark: false, .. } => Some(format!(
             ":root {{ color: {fg}; }}\na {{ color: {link}; }}\n"
         )),
         // Every background but an image's: for a picture the ground is
@@ -215,7 +224,7 @@ fn theme_css(theme: chapbook_core::Theme) -> Option<String> {
         // not lose it, and Standard Ebooks paints its realistic plates
         // on `currentColor` in the dark for the same reason — a rule the
         // blanket strip used to override, leaving black lines on black.
-        Theme::Dark => Some(format!(
+        Theme::Dark | Theme::Own { dark: true, .. } => Some(format!(
             "* {{ color: {fg} !important; }}\n\
              *:not(img) {{ background-color: transparent !important; }}\n\
              a {{ color: {link} !important; }}\n"

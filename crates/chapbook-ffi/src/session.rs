@@ -665,6 +665,9 @@ pub unsafe extern "C" fn cb_session_settings(
                     Theme::Light => cb_theme::CB_THEME_LIGHT,
                     Theme::Sepia => cb_theme::CB_THEME_SEPIA,
                     Theme::Dark => cb_theme::CB_THEME_DARK,
+                    // Only a Rust host can set one, so nobody asks here.
+                    Theme::Own { dark: true, .. } => cb_theme::CB_THEME_DARK,
+                    Theme::Own { .. } => cb_theme::CB_THEME_LIGHT,
                 },
             },
             "settings"
@@ -720,6 +723,7 @@ pub unsafe extern "C" fn cb_session_set_settings(
                 // travels through its own calls; a host that never touches
                 // the font must not clear it by setting the font size.
                 font_family: current_family,
+                ..ReadingSettings::default()
             },
             match scope {
                 cb_settings_scope::CB_SCOPE_GLOBAL => SettingsScope::Global,

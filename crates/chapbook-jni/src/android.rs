@@ -1718,6 +1718,13 @@ pub extern "system" fn Java_com_ophymx_chapbook_Native_settings(
                     Theme::Light => 0.0,
                     Theme::Sepia => 1.0,
                     Theme::Dark => 2.0,
+                    Theme::Own { dark, .. } => {
+                        if dark {
+                            2.0
+                        } else {
+                            0.0
+                        }
+                    }
                 },
             ]
         })

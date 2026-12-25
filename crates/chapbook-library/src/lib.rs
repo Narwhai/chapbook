@@ -940,6 +940,8 @@ impl Library {
                         // NULL is the publisher's font, which is what every
                         // row written before v5 means.
                         font_family: row.get::<_, Option<String>>(5)?,
+                        // Not kept here: hosts that set these store their own.
+                        ..ReadingSettings::default()
                     })
                 },
             )

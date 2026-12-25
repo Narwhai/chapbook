@@ -7,7 +7,6 @@ use chapbook_core::{resolve_in_text, BookKind, LayeredLocator, Locator, Point};
 use chapbook_library::AnnotationKind;
 use chapbook_paint::FrameIntent;
 
-use crate::text_surface::unit_locator_text;
 use crate::Session;
 
 /// A stored highlight resolved into the open book's locator space.
@@ -352,20 +351,9 @@ impl Session {
         }
     }
 
-    /// Char counts around the current unit. The per-unit counts are a
-    /// property of the file — computed once per session (the one remaining
-    /// whole-book pass) and reused by every subsequent capture, so saving
-    /// a position on suspend stops re-parsing the entire spine.
+    /// Char counts around the current unit.
     pub(crate) fn unit_char_context(&self) -> UnitCharContext {
-        let counts = self.char_counts.get_or_init(|| {
-            (0..self.book.publication().spine().len())
-                .map(|i| {
-                    unit_locator_text(self.book.publication(), i)
-                        .map(|text| text.chars().count() as u64)
-                        .unwrap_or(0)
-                })
-                .collect()
-        });
+        let counts = self.unit_counts();
         UnitCharContext {
             text: self.cached_unit_text(self.spine).unwrap_or_default(),
             prior: counts.iter().take(self.spine).sum(),
