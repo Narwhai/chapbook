@@ -18,6 +18,7 @@
 mod cfi;
 mod foreign;
 mod math_fallback;
+mod notes;
 mod offsets;
 mod parse;
 mod stylo_data;
@@ -28,6 +29,7 @@ mod tree;
 pub use cfi::{cfi_for_offset, offset_for_cfi};
 pub(crate) use foreign::is_svg_root;
 pub use foreign::MathSource;
+pub use notes::{note_ref, note_text, text_between, NoteRef, NoteRun};
 pub use offsets::{links, locator_offset_of, locator_offsets, locator_text, node_tag, Link};
 pub use parse::parse_xhtml;
 pub use stylo_impls::DomNode;

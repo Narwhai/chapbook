@@ -123,3 +123,43 @@ fn a_book_can_be_read_without_its_own_styles() {
         "its boxes and colors are gone"
     );
 }
+
+#[test]
+fn words_are_found_however_they_are_written() {
+    let mut s = open_isolated("host-words", &fixture("epub/illustrated.epub"));
+    s.set_metrics(metrics());
+    let _ = s.frame();
+    s.next_page();
+    let here = s.locator();
+    let words = s.text_between(here.spine_index, here.char_offset, here.char_offset + 80);
+    let (unit, start, end) = s.find_words(&words, here).expect("the words");
+    assert_eq!((unit, start), (here.spine_index, here.char_offset));
+    assert_eq!(s.text_between(unit, start, end), words);
+    // Broken over lines and with soft hyphens, and from a place far off.
+    let other = words.replace(' ', "\n\u{ad}");
+    let far = Locator::new(s.spine_len() - 1, 0);
+    assert_eq!(s.find_words(&other, here), Some((unit, start, end)));
+    assert!(s.find_words(&other, far).is_some());
+    assert_eq!(s.find_words("words that aren't in it", here), None);
+    assert_eq!(s.find_words(" ", here), None);
+}
+
+#[test]
+fn a_range_grows_to_the_words_it_cuts() {
+    let mut s = open_isolated("host-whole", &fixture("epub/illustrated.epub"));
+    s.set_metrics(metrics());
+    let _ = s.frame();
+    let at = s.locator().char_offset;
+    let words = s.text_between(0, at, at + 200);
+    let two: Vec<&str> = words.split_whitespace().take(2).collect();
+    let (_, start, end) = s.find_words(&two.join(" "), s.locator()).unwrap();
+    assert_eq!(s.whole_words(0, start + 1, end - 1), (start, end));
+    assert_eq!(
+        s.whole_words(0, start, end + 1),
+        (start, end),
+        "without the space after"
+    );
+    let space = start + two[0].chars().count() as u32;
+    let (from, to) = s.whole_words(0, space, space + 1);
+    assert_eq!(from, to, "a space is nothing");
+}

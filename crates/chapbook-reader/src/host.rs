@@ -3,9 +3,11 @@
 //! what comes next before it's asked for.
 
 use chapbook_core::{
-    find_quote_nearest, resolve_in_text, LayeredLocator, Locator, ResolvedOffset, Rgba,
+    find_quote_nearest, resolve_in_text, LayeredLocator, Locator, Point, ResolvedOffset, Rgba,
 };
+use chapbook_layout::dom::{self, Link, NoteRun};
 use chapbook_paint::FrameIntent;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::text_surface::unit_locator_text;
 use crate::Session;
@@ -17,6 +19,18 @@ pub struct Mark {
     pub start: u32,
     pub end: u32,
     pub color: Rgba,
+}
+
+/// A footnote: its number or sign, where it is, and what it says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub label: String,
+    /// The characters of the link that leads to it, in the current unit.
+    pub start: u32,
+    pub end: u32,
+    /// For [`Session::follow_link`].
+    pub href: String,
+    pub paragraphs: Vec<Vec<NoteRun>>,
 }
 
 impl Session {
@@ -164,14 +178,154 @@ impl Session {
         Some(self.layout(self.spine)?.page_of(offset))
     }
 
-    /// The text between two characters of a unit, its spaces collapsed.
-    pub fn text_between(&self, spine: usize, start: u32, end: u32) -> String {
-        let text = self.cached_unit_text(spine).unwrap_or_default();
-        let part: String = text
-            .chars()
-            .skip(start as usize)
-            .take(end.saturating_sub(start) as usize)
-            .collect();
-        part.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+    /// The character each of these elements of a unit starts at, by `id`.
+    pub fn offsets_of_anchors(&self, spine: usize, ids: &[&str]) -> Vec<Option<u32>> {
+        let book = self.book.publication();
+        let doc = book
+            .spine_item(spine)
+            .ok()
+            .and_then(|item| dom::parse_xhtml(&book.unit_bytes(spine).ok()?, &item.href).ok());
+        let offsets = doc.as_ref().map(dom::locator_offsets).unwrap_or_default();
+        let find = |id: &&str| offsets.get(&doc.as_ref()?.element_by_id(id)?).copied();
+        ids.iter().map(find).collect()
     }
+
+    /// The character under a point, if there's one right there.
+    pub fn char_at(&mut self, x: f32, y: f32) -> Option<u32> {
+        let (px, py) = self.content_point(x, y);
+        let (spine, page) = (self.spine, self.page);
+        self.layout_unit(spine)?
+            .pages
+            .get(page)?
+            .offset_at_exact(Point::new(px, py))
+    }
+
+    /// The footnote a link leads to, if that's what the link under a point is.
+    pub fn note_at(&mut self, x: f32, y: f32) -> Option<Note> {
+        let at = self.char_at(x, y)?;
+        let spine = self.spine;
+        self.layout_unit(spine)?;
+        let link = self
+            .unit(spine)?
+            .links
+            .as_ref()?
+            .iter()
+            .find(|l| (l.start..l.end).contains(&at))?
+            .clone();
+        self.note_of(spine, &link)
+    }
+
+    fn note_of(&self, spine: usize, link: &Link) -> Option<Note> {
+        let book = self.book.publication();
+        let parse = |unit: usize| {
+            let href = book.spine_item(unit).ok()?.href.clone();
+            Some((
+                dom::parse_xhtml(&book.unit_bytes(unit).ok()?, &href).ok()?,
+                href,
+            ))
+        };
+        let (path, id) = link.href.split_once('#')?;
+        let (doc, href) = parse(spine)?;
+        let found = dom::note_ref(&doc, link)?;
+        let paragraphs = if path.is_empty() {
+            dom::note_text(&doc, id, &found)?
+        } else {
+            let target = chapbook_epub::resolve_href(&href, path);
+            match self.spine_index_of(&target)? {
+                unit if unit == spine => dom::note_text(&doc, id, &found)?,
+                unit => dom::note_text(&parse(unit)?.0, id, &found)?,
+            }
+        };
+        Some(Note {
+            label: found.label,
+            start: link.start,
+            end: link.end,
+            href: link.href.clone(),
+            paragraphs,
+        })
+    }
+
+    /// The text between two characters of a unit: its spaces collapsed, and a
+    /// blank line between paragraphs.
+    pub fn text_between(&self, spine: usize, start: u32, end: u32) -> String {
+        let book = self.book.publication();
+        let doc = book
+            .spine_item(spine)
+            .ok()
+            .and_then(|item| dom::parse_xhtml(&book.unit_bytes(spine).ok()?, &item.href).ok());
+        doc.map_or(String::new(), |doc| dom::text_between(&doc, start, end))
+    }
+
+    /// These characters without white space at either end, and with all of the
+    /// words they start and end in.
+    pub fn whole_words(&self, spine: usize, start: u32, end: u32) -> (u32, u32) {
+        let text = self.cached_unit_text(spine).unwrap_or_default();
+        let (mut from, mut to) = (end, start);
+        let mut at = 0;
+        for segment in text.split_word_bounds() {
+            let next = at + segment.chars().count() as u32;
+            if at < end && next > start && !segment.chars().all(char::is_whitespace) {
+                let is_word = segment.chars().any(char::is_alphanumeric);
+                from = from.min(if is_word { at } else { at.max(start) });
+                to = to.max(if is_word { next } else { next.min(end) });
+            }
+            at = next;
+        }
+        // There's nothing but white space in it.
+        if from >= to {
+            (start, start)
+        } else {
+            (from, to)
+        }
+    }
+
+    /// Where some words are, nearest to a place: their unit, and the characters
+    /// they start and end at. Spaces, hyphenation and the shapes of quotes and
+    /// dashes don't have to be the same, as they aren't in another edition.
+    pub fn find_words(&self, words: &str, near: Locator) -> Option<(usize, u32, u32)> {
+        let (wanted, _) = fold(words);
+        if wanted.is_empty() {
+            return None;
+        }
+        let length = wanted.chars().count();
+        let mut units: Vec<usize> = (0..self.spine_len()).collect();
+        units.sort_by_key(|unit| unit.abs_diff(near.spine_index));
+        units.into_iter().find_map(|unit| {
+            let (text, offsets) = fold(&self.cached_unit_text(unit)?);
+            // Counted along the way: matches come in order.
+            let (mut chars, mut byte) = (0, 0);
+            let found = text.match_indices(&wanted).map(|(at, _)| {
+                chars += text[byte..at].chars().count();
+                byte = at;
+                (offsets[chars], offsets[chars + length - 1] + 1)
+            });
+            let from = if unit == near.spine_index {
+                near.char_offset
+            } else {
+                0
+            };
+            let (start, end) = found.min_by_key(|(start, _)| start.abs_diff(from))?;
+            Some((unit, start, end))
+        })
+    }
+}
+
+/// Text without what differs between editions of it, and which character each
+/// that's left was.
+fn fold(text: &str) -> (String, Vec<u32>) {
+    let mut folded = String::with_capacity(text.len());
+    let mut offsets = Vec::with_capacity(text.len());
+    for (at, c) in text.chars().enumerate() {
+        let c = match c {
+            c if c.is_whitespace() => continue,
+            '\u{ad}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' => continue,
+            '\u{2018}' | '\u{2019}' | '\u{201b}' => '\'',
+            '\u{201c}' | '\u{201d}' | '\u{201f}' => '"',
+            '\u{2010}'..='\u{2015}' => '-',
+            c => c,
+        };
+        folded.push(c);
+        offsets.push(at as u32);
+    }
+    (folded, offsets)
 }

@@ -371,7 +371,7 @@ impl Session {
 
     /// Spine index of a container-root path, tolerating the leading slash
     /// EPUB manifests may or may not carry.
-    fn spine_index_of(&self, href: &str) -> Option<usize> {
+    pub(crate) fn spine_index_of(&self, href: &str) -> Option<usize> {
         let want = href
             .split('#')
             .next()

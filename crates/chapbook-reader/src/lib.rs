@@ -80,9 +80,10 @@ pub use chapbook_opds::http::{Body, HttpClient, HttpError, HttpRequest, HttpResp
 // rather than depended on directly, so a shell keeps depending on this
 // crate alone — `docs/STABILITY.md`'s rule — and cannot skew versions
 // with the engine it drives.
+pub use chapbook_layout::dom::NoteRun;
 #[cfg(feature = "opds")]
 pub use chapbook_opds;
-pub use host::Mark;
+pub use host::{Mark, Note};
 pub use open::open_publication;
 
 /// Waker slot shared with the loader thread; the shell installs its wakeup

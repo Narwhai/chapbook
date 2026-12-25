@@ -186,12 +186,14 @@ fn fill_rect(pixmap: &mut PixmapMut<'_>, rect: &Rect, color: Rgba, scale: f32) {
     if color.is_transparent() {
         return;
     }
-    let Some(r) = tiny_skia::Rect::from_xywh(
-        rect.origin.x * scale,
-        rect.origin.y * scale,
-        rect.size.w * scale,
-        rect.size.h * scale,
-    ) else {
+    let (left, right) = (rect.origin.x, rect.origin.x + rect.size.w);
+    let (mut top, mut bottom) = (rect.origin.y * scale, (rect.origin.y + rect.size.h) * scale);
+    // Marked lines stand on each other: blended where they meet, there would be a
+    // line between them. A rule or an underline is as thick as it says.
+    if bottom - top >= 4.0 {
+        (top, bottom) = (top.round(), bottom.round());
+    }
+    let Some(r) = tiny_skia::Rect::from_ltrb(left * scale, top, right * scale, bottom) else {
         return;
     };
     let mut paint = tiny_skia::Paint::default();
