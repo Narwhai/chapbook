@@ -142,6 +142,18 @@ impl Session {
         true
     }
 
+    /// How many pages the current unit has, if it's laid out.
+    pub fn laid_pages(&self) -> Option<usize> {
+        Some(self.layout(self.spine)?.pages.len())
+    }
+
+    /// Goes somewhere as the book is opened: there is no way back from it.
+    pub fn start_at(&mut self, at: Locator) {
+        if self.goto(at) {
+            self.back_stack.clear();
+        }
+    }
+
     /// The page of the current unit an element is on, by its `id`.
     pub fn page_of_anchor(&self, id: &str) -> Option<usize> {
         self.layout(self.spine)?.anchors.get(id).copied()

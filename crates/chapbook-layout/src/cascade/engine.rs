@@ -205,7 +205,9 @@ impl StyleEngine {
 /// The theme's user-origin sheet. `Light` is the identity theme and
 /// injects nothing, so an unthemed pipeline is byte-identical to the
 /// pre-theme one. `Sepia` is gentle: it recolors the *defaults* (normal
-/// user-origin declarations, so publisher colors win where specified).
+/// user-origin declarations, so publisher colors win where specified), and
+/// only takes away a ground the publisher gives the whole page, which would
+/// lie on the reader's paper as a patch.
 /// `Dark` forces: publisher text/background colors are overridden with
 /// `!important` — a light-on-light aside is unreadable in night mode, and
 /// readability beats design there (the Readium/Calibre convention).
@@ -216,7 +218,8 @@ fn theme_css(theme: chapbook_core::Theme) -> Option<String> {
     match theme {
         Theme::Light => None,
         Theme::Sepia | Theme::Own { dark: false, .. } => Some(format!(
-            ":root {{ color: {fg}; }}\na {{ color: {link}; }}\n"
+            ":root {{ color: {fg}; }}\na {{ color: {link}; }}\n\
+             html, body {{ background-color: transparent !important; }}\n"
         )),
         // Every background but an image's: for a picture the ground is
         // part of the picture. Line art shipped black on transparent is

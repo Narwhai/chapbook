@@ -436,8 +436,21 @@ fn fold_char(c: char) -> char {
 /// indentation and all — so a results list needs it tidied.
 fn context_around(chars: &[char], start: u32, end: u32) -> (String, (u32, u32)) {
     const CONTEXT_CHARS: usize = 40;
-    let from = (start as usize).saturating_sub(CONTEXT_CHARS);
-    let to = (end as usize + CONTEXT_CHARS).min(chars.len());
+    let mut from = (start as usize).saturating_sub(CONTEXT_CHARS);
+    let mut to = (end as usize + CONTEXT_CHARS).min(chars.len());
+    // Whole words only, unless it's all one.
+    let is_space = |at: usize| chars[at].is_whitespace();
+    if from > 0 && !is_space(from - 1) {
+        from = (from..start as usize)
+            .find(|at| is_space(*at))
+            .unwrap_or(from);
+    }
+    if to < chars.len() && !is_space(to) {
+        to = (end as usize..to)
+            .rev()
+            .find(|at| is_space(*at))
+            .unwrap_or(to);
+    }
 
     let mut context = String::new();
     let (mut match_start, mut match_end) = (0u32, 0u32);
