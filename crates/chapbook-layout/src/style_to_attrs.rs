@@ -1,16 +1,17 @@
 //! The `ComputedValues` → cosmic-text mapping, in one place.
 //!
 //! Supported subset (everything else falls back, documented here):
-//! family (first family in the list; the rest are cosmic-text's fallback
-//! job), weight, italic (oblique ≈ italic), size, color, per-block line
-//! height, text-align. Unsupported → fallback: `font-stretch` → normal;
-//! `letter-spacing`/`word-spacing` → none (M5); `font-variant`/small-caps →
-//! plain; `text-indent` → not applied (needs first-line indent support in
-//! the line breaker; tracked M5 gap); `text-transform` → none.
+//! family (the first in the list that's installed), weight, italic
+//! (oblique ≈ italic), size, color, line height, text-align, letter-spacing.
+//! Unsupported → fallback: `font-stretch` → normal; `word-spacing` → none.
+//! What changes the text itself (`text-transform`, small capitals, white
+//! space) is `crate::text_style`'s.
+
+use std::collections::HashSet;
 
 use cosmic_text::{
-    Align, Attrs, Color as CosmicColor, Family, Style as CosmicStyle, TextDecoration,
-    UnderlineStyle, Weight,
+    Align, Attrs, Color as CosmicColor, Family, FontSystem, Metrics, Style as CosmicStyle,
+    TextDecoration, UnderlineStyle, Weight,
 };
 use style::color::AbsoluteColor;
 use style::properties::ComputedValues;
@@ -54,22 +55,87 @@ pub fn text_color(style: &ComputedValues) -> Rgba {
     rgba(&style.get_inherited_text().color)
 }
 
-/// cosmic-text `Attrs` for a styled inline run. `metadata` is the span index
-/// the layout uses to map glyphs back to their source run.
-pub fn attrs_for(style: &ComputedValues, metadata: usize) -> Attrs<'_> {
-    let font = style.get_font();
+/// The families a font system has, lowercased.
+pub struct Installed(HashSet<String>);
 
-    let family = match font.font_family.families.iter().next() {
-        Some(SingleFontFamily::FamilyName(name)) => Family::Name(&name.name),
-        Some(SingleFontFamily::Generic(generic)) => match generic {
-            GenericFontFamily::SansSerif => Family::SansSerif,
-            GenericFontFamily::Monospace => Family::Monospace,
-            GenericFontFamily::Cursive => Family::Cursive,
-            GenericFontFamily::Fantasy => Family::Fantasy,
-            _ => Family::Serif,
-        },
-        None => Family::Serif,
-    };
+impl Installed {
+    pub fn of(fonts: &FontSystem) -> Installed {
+        let families = fonts.db().faces().flat_map(|f| f.families.iter());
+        Installed(families.map(|(name, _)| name.to_lowercase()).collect())
+    }
+
+    /// The first family of a list that's there, as CSS has it. When none is,
+    /// a sans-serif the book names is still better answered by another than
+    /// by a serif.
+    fn choose<'a>(&self, style: &'a ComputedValues) -> Family<'a> {
+        const SANS: [&str; 12] = [
+            "arial",
+            "helvetica",
+            "verdana",
+            "tahoma",
+            "trebuchet",
+            "calibri",
+            "futura",
+            "gill sans",
+            "myriad",
+            "sans",
+            "avenir",
+            "frutiger",
+        ];
+        const MONO: [&str; 5] = ["courier", "consolas", "monaco", "mono", "menlo"];
+        let like = style
+            .get_font()
+            .font_family
+            .families
+            .iter()
+            .find_map(|family| {
+                let SingleFontFamily::FamilyName(name) = family else {
+                    return None;
+                };
+                let name = name.name.to_lowercase();
+                let is_like = |known: &[&str]| known.iter().any(|k| name.contains(k));
+                match () {
+                    _ if is_like(&MONO) => Some(Family::Monospace),
+                    _ if is_like(&SANS) => Some(Family::SansSerif),
+                    _ => None,
+                }
+            });
+        for family in style.get_font().font_family.families.iter() {
+            match family {
+                SingleFontFamily::FamilyName(name) => {
+                    if self.0.contains(&name.name.to_lowercase()) {
+                        return Family::Name(&name.name);
+                    }
+                }
+                SingleFontFamily::Generic(generic) => match generic {
+                    GenericFontFamily::SansSerif | GenericFontFamily::SystemUi => {
+                        return Family::SansSerif
+                    }
+                    GenericFontFamily::Monospace => return Family::Monospace,
+                    GenericFontFamily::Cursive => return Family::Cursive,
+                    GenericFontFamily::Fantasy => return Family::Fantasy,
+                    GenericFontFamily::Serif => return Family::Serif,
+                    _ => {}
+                },
+            }
+        }
+        like.unwrap_or(Family::Serif)
+    }
+}
+
+/// cosmic-text `Attrs` for a styled inline run. `metadata` is the span index
+/// the layout uses to map glyphs back to their source run. A run in a line of
+/// another size says its own, times `scale`; the line is never lower for it
+/// than `strut`, its block's line height.
+pub fn attrs_for<'a>(
+    style: &'a ComputedValues,
+    metadata: usize,
+    scale: f32,
+    strut: f32,
+    installed: &Installed,
+) -> Attrs<'a> {
+    let font = style.get_font();
+    let family = installed.choose(style);
 
     let weight = Weight(font.font_weight.value().round() as u16);
     let style_flag = if font.font_style == style::values::computed::font::FontStyle::NORMAL {
@@ -84,7 +150,11 @@ pub fn attrs_for(style: &ComputedValues, metadata: usize) -> Attrs<'_> {
         .weight(weight)
         .style(style_flag)
         .color(CosmicColor::rgba(color.r, color.g, color.b, color.a))
-        .metadata(metadata);
+        .metadata(metadata)
+        .metrics(Metrics {
+            font_size: (font_size_px(style) * scale).max(0.5),
+            line_height: line_height_px(style).max(strut),
+        });
 
     // text-decoration-line → cosmic-text decorations (underline offsets and
     // thickness come from the font at shaping time).

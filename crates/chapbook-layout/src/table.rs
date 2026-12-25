@@ -18,7 +18,10 @@ use style::values::specified::box_::DisplayInside;
 
 use crate::dom::{NodeData, NodeId};
 
-use crate::boxtree::{append_collapsed_pub, display_of, BoxTreeInput, DisplayClass, InlineContent};
+use crate::boxtree::{
+    collect_inline_element, display_of, has_block_inside, BoxTreeInput, DisplayClass,
+    InlineContent, InlineRun,
+};
 
 pub struct TableBox {
     /// `<caption>`, laid out as an ordinary block above the grid.
@@ -103,7 +106,7 @@ pub fn build_table(input: &BoxTreeInput, node: NodeId) -> Option<TableBox> {
             }
             _ if *el.local_name() == markup5ever::local_name!("caption") => {
                 let mut content = InlineContent::default();
-                collect_flattened(input, *child, &style, &mut content);
+                collect_flattened(input, *child, &style, 0.0, &mut content);
                 if input.frag.get(child).is_some_and(|f| f.hyphens_auto) {
                     crate::hyphenate::apply(&mut content);
                 }
@@ -190,7 +193,7 @@ fn build_row(input: &BoxTreeInput, row: NodeId) -> Option<TableRow> {
             .min(100);
         all_th &= *el.local_name() == markup5ever::local_name!("th");
         let mut content = InlineContent::default();
-        collect_flattened(input, *child, &style, &mut content);
+        collect_flattened(input, *child, &style, 0.0, &mut content);
         if input.frag.get(child).is_some_and(|f| f.hyphens_auto) {
             crate::hyphenate::apply(&mut content);
         }
@@ -215,42 +218,33 @@ fn collect_flattened(
     input: &BoxTreeInput,
     node: NodeId,
     style: &ServoArc<ComputedValues>,
+    rise: f32,
     out: &mut InlineContent,
 ) {
     let doc = input.doc;
     for child in &doc.node(node).children {
         match &doc.node(*child).data {
             NodeData::Text(text) => {
-                append_collapsed_pub(
-                    out,
-                    text,
-                    input.locator.get(child).copied().unwrap_or(0),
-                    style.clone(),
-                );
+                let start = input.locator.get(child).copied().unwrap_or(0);
+                crate::text_style::append(out, text, start, style, rise);
             }
             NodeData::Element(_) => {
-                if doc.is_html_element(*child, &markup5ever::local_name!("br")) {
-                    let offset = input.locator.get(child).copied().unwrap_or(0);
-                    out.runs.push(crate::boxtree::InlineRun {
-                        text: "\n".to_string(),
-                        offsets: vec![offset],
-                        style: style.clone(),
-                    });
-                    continue;
-                }
                 let Some(child_style) = doc.primary_styles(*child) else {
                     continue;
                 };
                 match display_of(&child_style) {
                     DisplayClass::None => {}
+                    DisplayClass::Inline if !has_block_inside(input, *child) => {
+                        collect_inline_element(input, *child, style, child_style, rise, out);
+                    }
                     DisplayClass::Inline => {
-                        collect_flattened(input, *child, &child_style, out);
+                        collect_flattened(input, *child, &child_style, rise, out)
                     }
                     _ => {
                         // Block-level inside a cell: hard break, then its
                         // content, then a break before whatever follows.
                         push_break(out, input, *child);
-                        collect_flattened(input, *child, &child_style, out);
+                        collect_flattened(input, *child, &child_style, 0.0, out);
                         push_break(out, input, *child);
                     }
                 }
@@ -271,9 +265,7 @@ fn push_break(out: &mut InlineContent, input: &BoxTreeInput, node: NodeId) {
         return;
     }
     let offset = input.locator.get(&node).copied().unwrap_or(0);
-    out.runs.push(crate::boxtree::InlineRun {
-        text: "\n".to_string(),
-        offsets: vec![offset],
-        style: input.doc.primary_styles(node).expect("styled element"),
-    });
+    let style = input.doc.primary_styles(node).expect("styled element");
+    out.runs
+        .push(InlineRun::generated("\n".into(), offset, style));
 }

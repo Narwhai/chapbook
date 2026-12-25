@@ -117,7 +117,7 @@ fn a_selection_change_damages_only_the_lines_it_touches() {
     s.set_metrics(metrics());
     s.frame().expect("frame");
 
-    assert!(s.selection_begin(100.0, 70.0), "press must hit the heading");
+    assert!(s.selection_begin(100.0, 90.0), "press must hit the heading");
     s.selection_drag(400.0, 70.0);
     let frame = s.frame().expect("frame");
     assert_eq!(frame.intent, FrameIntent::Selection);
@@ -148,7 +148,7 @@ fn a_highlight_damages_only_its_own_lines() {
     s.set_metrics(metrics());
     s.frame().expect("frame");
 
-    assert!(s.selection_begin(100.0, 70.0), "press must hit the heading");
+    assert!(s.selection_begin(100.0, 90.0), "press must hit the heading");
     s.selection_drag(400.0, 70.0);
     let selection = s
         .frame()
@@ -187,7 +187,7 @@ fn a_change_that_cannot_name_its_region_repaints_everything() {
 
     // A live selection knows its lines; a reflow does not, and the
     // pessimistic answer has to win rather than the stated one.
-    assert!(s.selection_begin(100.0, 70.0), "press must hit the heading");
+    assert!(s.selection_begin(100.0, 90.0), "press must hit the heading");
     s.selection_drag(400.0, 70.0);
     s.set_metrics(metrics().with_rotation(Rotation::Half));
     let frame = s.frame().expect("frame");
@@ -357,7 +357,7 @@ fn a_turned_panel_gets_turned_pixels_and_untwisted_input() {
     assert_eq!((upright.width(), upright.height()), (600, 800));
 
     // A selection over the heading, in page space.
-    assert!(s.selection_begin(100.0, 70.0));
+    assert!(s.selection_begin(100.0, 90.0));
     s.selection_drag(400.0, 70.0);
     let expected = s.selected_range().expect("selection over the heading");
     s.selection_clear();

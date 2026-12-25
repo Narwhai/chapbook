@@ -14,12 +14,13 @@
 //! sub-paginator and translated into place). The float is placed against
 //! the content edge without advancing the flow, and line boxes of
 //! following inline content shorten beside it — a line sits beside the
-//! float only when it fits entirely above the float's bottom margin edge;
-//! first-line indents apply beside floats too. `clear` works on any block.
-//! Floats never cross a page boundary: bands are dropped at every page
-//! break, and a float taller than a page truncates. Shrink-to-fit floated
-//! blocks and floats nested in floats stay in normal flow; images and
-//! tables ignore float bands (documented degradations).
+//! float when it overlaps it by more than a sliver; first-line indents
+//! apply beside floats too. `clear` works on any block. A block without a
+//! width of its own shrinks to fit its longest line, as a dropped initial
+//! does. Floats never cross a page boundary: bands are dropped at every page
+//! break. A float taller than a page, or as wide as it, and floats nested in
+//! floats stay in normal flow; images and tables ignore float bands
+//! (documented degradations).
 //!
 //! Hyphenation: `hyphens: auto` content arrives with soft hyphens already
 //! inserted (see `crate::hyphenate`); cosmic-text breaks after them and
@@ -38,9 +39,11 @@ use chapbook_paint::{
     LineFragment, Page,
 };
 
-use crate::boxtree::{BlockBox, BlockKind, InlineContent};
+use crate::boxtree::{BlockBox, BlockKind, ImageSize, InlineContent, Inset, InsetKind};
 use crate::fragmentation::BreakRule;
-use crate::style_to_attrs::{align_for, attrs_for, font_size_px, line_height_px, text_color};
+use crate::style_to_attrs::{
+    align_for, attrs_for, font_size_px, line_height_px, text_color, Installed,
+};
 
 /// One shaped visual line, ready to be placed on a page.
 #[derive(Clone)]
@@ -61,6 +64,17 @@ struct ShapedLine {
     /// (run index, glyph index) of every space glyph, for manual
     /// justification of split-off first lines.
     spaces: Vec<(usize, usize)>,
+    /// Images and formulas that stand in it.
+    insets: Vec<LineInset>,
+}
+
+#[derive(Clone)]
+struct LineInset {
+    x: f32,
+    /// How far its baseline is over the line's.
+    rise: f32,
+    inset: Inset,
+    style: style::servo_arc::Arc<ComputedValues>,
 }
 
 pub(crate) struct Paginator<'f> {
@@ -76,6 +90,10 @@ pub(crate) struct Paginator<'f> {
     pending_margin: f32,
     /// A forced break-after is pending: next content starts a new page.
     force_break: bool,
+    /// The page was started by the chapter or by a forced break, and not
+    /// because the last was full. Then a margin at its top counts: it's the
+    /// space a book puts over the start of a chapter.
+    is_opening: bool,
     /// Where the previous block's fragments start, for keep-with-next.
     last_anchor: Option<KeepAnchor>,
     /// The previous block declared `break-after: avoid`.
@@ -85,6 +103,8 @@ pub(crate) struct Paginator<'f> {
     active_keep: Option<KeepAnchor>,
     /// Per page: smallest locator offset placed on it (u32::MAX = none yet).
     page_locators: Vec<u32>,
+    /// Just past the last character that was placed.
+    text_end: u32,
     /// Active float exclusion per side, page-local (cleared at page breaks).
     float_left: Option<FloatBand>,
     float_right: Option<FloatBand>,
@@ -94,6 +114,8 @@ pub(crate) struct Paginator<'f> {
     /// True in the detached sub-paginator that lays out a float's content:
     /// suppresses float interception (floats never nest).
     in_float: bool,
+    /// The families there are, for choosing from a stylesheet's lists.
+    installed: Installed,
     /// Images whose element carries a `filter`, to compose into derived
     /// images once the store can be borrowed for writing (`resolve_filters`).
     pending_filters: Vec<PendingFilter>,
@@ -214,6 +236,7 @@ impl<'f> Paginator<'f> {
             page.content_height(),
         );
         let mut p = Paginator {
+            installed: Installed::of(fonts),
             fonts,
             page,
             content,
@@ -222,10 +245,12 @@ impl<'f> Paginator<'f> {
             placed_on_page: 0,
             pending_margin: 0.0,
             force_break: false,
+            is_opening: false,
             last_anchor: None,
             last_avoid_after: false,
             active_keep: None,
             page_locators: Vec::new(),
+            text_end: 0,
             float_left: None,
             float_right: None,
             hyphen_cache: std::collections::HashMap::new(),
@@ -233,18 +258,17 @@ impl<'f> Paginator<'f> {
             pending_filters: Vec::new(),
         };
         p.new_page();
+        p.is_opening = true;
         p
     }
 
     pub fn finish(mut self) -> (Vec<Page>, Vec<u32>, Vec<PendingFilter>) {
-        // Backfill locator starts for pages that carried no text.
-        let mut last = 0u32;
-        for loc in &mut self.page_locators {
-            if *loc == u32::MAX {
-                *loc = last;
-            } else {
-                last = *loc;
-            }
+        // A page without text is where the text after it starts, so that no
+        // offset of the text before it leads there.
+        let mut next = self.text_end;
+        for loc in self.page_locators.iter_mut().rev() {
+            next = next.min(*loc);
+            *loc = next;
         }
         (self.pages, self.page_locators, self.pending_filters)
     }
@@ -258,6 +282,7 @@ impl<'f> Paginator<'f> {
         self.page_locators.push(u32::MAX);
         self.y = 0.0;
         self.placed_on_page = 0;
+        self.is_opening = false;
         // Margins are discarded at fragmentainer boundaries.
         self.pending_margin = 0.0;
         // Floats never cross a page boundary.
@@ -278,6 +303,12 @@ impl<'f> Paginator<'f> {
     /// `x` is the left inset of the block's content box within the page
     /// content box; `width` its content width.
     pub fn place_block(&mut self, block: &BlockBox, x: f32, width: f32) {
+        self.place_block_in(block, x, width, true);
+    }
+
+    /// `is_sized`: whether the block's own `width` counts. A float's has been
+    /// taken into account by then.
+    fn place_block_in(&mut self, block: &BlockBox, x: f32, width: f32, is_sized: bool) {
         let style = &block.style;
         // A float leaves the flow entirely: it is placed against a content
         // edge and registers an exclusion band instead of advancing the
@@ -288,16 +319,14 @@ impl<'f> Paginator<'f> {
         if !block.anonymous && !self.in_float {
             if let Some(side) = float_side(style) {
                 match &block.kind {
-                    BlockKind::Image {
-                        width: iw,
-                        height: ih,
-                    } => {
-                        self.place_float_image(block, *iw, *ih, x, width, side);
+                    BlockKind::Image(size) => {
+                        self.place_float_image(block, size, x, width, side);
                         return;
                     }
                     BlockKind::Container(_) | BlockKind::Inline(_) => {
-                        if let Some(w) = explicit_width_px(style, width) {
-                            self.place_float_block(block, x, width, w, side);
+                        let w = explicit_width_px(style, width)
+                            .unwrap_or_else(|| self.longest_line(block, width).ceil());
+                        if w < width * 0.9 && self.place_float_block(block, x, width, w, side) {
                             return;
                         }
                     }
@@ -333,7 +362,8 @@ impl<'f> Paginator<'f> {
         // `push_image` paints it at the image's rect — or, under a
         // `filter`, composes it into the derived image, since CSS filters
         // the whole element, ground included.
-        let decoration = if block.anonymous || matches!(block.kind, BlockKind::Image { .. }) {
+        let has_own_ground = matches!(block.kind, BlockKind::Image(_) | BlockKind::Rule);
+        let decoration = if block.anonymous || has_own_ground {
             None
         } else {
             box_decoration_of(style)
@@ -344,11 +374,10 @@ impl<'f> Paginator<'f> {
             .unwrap_or_default();
 
         if !block.anonymous {
-            if block.frag.break_before == BreakRule::Page && !self.at_page_top() {
+            let is_forced = self.force_break || block.frag.break_before == BreakRule::Page;
+            if is_forced && !self.at_page_top() {
                 self.new_page();
-            }
-            if self.force_break && !self.at_page_top() {
-                self.new_page();
+                self.is_opening = true;
             }
             self.force_break = false;
             let (clear_left, clear_right) = clear_sides(style);
@@ -372,8 +401,8 @@ impl<'f> Paginator<'f> {
             self.pages.last().unwrap().fragments.len(),
         );
 
-        let inner_x = x + margin_left + border.left + pad_left;
-        let inner_w = (width
+        let mut inner_x = x + margin_left + border.left + pad_left;
+        let mut inner_w = (width
             - margin_left
             - margin_right
             - border.left
@@ -381,6 +410,39 @@ impl<'f> Paginator<'f> {
             - pad_left
             - pad_right)
             .max(1.0);
+        let mut outer = (
+            x + margin_left,
+            (width - margin_left - margin_right).max(1.0),
+        );
+        // A block narrower than there's room for, with `margin: auto` saying
+        // which side the rest goes to.
+        let is_flow = matches!(
+            block.kind,
+            BlockKind::Container(_) | BlockKind::Inline(_) | BlockKind::Rule
+        );
+        if is_sized && is_flow && !block.anonymous {
+            let asked = explicit_width_px(style, cw);
+            let most = max_size_px(&style.get_position().max_width, cw);
+            let own = [asked, most]
+                .into_iter()
+                .flatten()
+                .fold(f32::INFINITY, f32::min);
+            // One that leaves no room for words is a trick, not a width.
+            let own = own.max(font_size_px(style) * 3.0);
+            if own < inner_w {
+                let spare = inner_w - own;
+                let m = style.get_margin();
+                let shift = match (is_auto(&m.margin_left), is_auto(&m.margin_right)) {
+                    (true, true) => spare / 2.0,
+                    (true, false) => spare,
+                    _ if matches!(block.kind, BlockKind::Rule) => spare / 2.0,
+                    _ => 0.0,
+                };
+                inner_x += shift;
+                inner_w = own;
+                outer = (outer.0 + shift, outer.1 - spare);
+            }
+        }
 
         // A decorated box pins its top edge here: commit margins and record
         // where the box begins so slices can be emitted per page.
@@ -419,19 +481,34 @@ impl<'f> Paginator<'f> {
                     text_indent_px(style, inner_w)
                 };
                 let tag = crate::dom::node_tag(block.node);
-                let y_flow = self.y
-                    + if self.at_page_top() {
-                        0.0
-                    } else {
-                        self.pending_margin
-                    };
+                let y_flow = self.y + self.margin_due();
                 let band_active = [self.float_left, self.float_right]
                     .iter()
                     .any(|b| b.is_some_and(|b| b.y_end > y_flow + 0.01));
                 if band_active {
                     self.place_inline_with_floats(inline, block, inner_x, inner_w, indent, tag);
                 } else {
-                    let lines = if indent > 0.5 {
+                    let mut indent = indent;
+                    let mut marked = None;
+                    if let Some(marker) = &block.marker {
+                        // Beside the text, so its lines all start at one
+                        // place, or part of it.
+                        if !marker.is_inside {
+                            indent = -self.longest_of(&marker.content, style);
+                        }
+                        let runs = marker
+                            .content
+                            .runs
+                            .iter()
+                            .chain(&inline.runs)
+                            .cloned()
+                            .collect();
+                        marked = Some(InlineContent { runs });
+                    }
+                    let inline = marked.as_ref().unwrap_or(inline);
+                    // Out to the page's edge, and no further.
+                    let indent = indent.max(-(inner_x + self.content.origin.x * 0.8));
+                    let lines = if indent.abs() > 0.5 {
                         self.shape_inline_indented(inline, style, inner_w, indent)
                     } else {
                         self.shape_inline(inline, style, inner_w)
@@ -439,8 +516,8 @@ impl<'f> Paginator<'f> {
                     self.place_lines(lines, block, inner_x, tag);
                 }
             }
-            BlockKind::Image { width, height } => {
-                self.place_image(block, *width, *height, inner_x, inner_w);
+            BlockKind::Image(size) => {
+                self.place_image(block, size, inner_x, inner_w);
             }
             #[cfg(feature = "mathml")]
             BlockKind::Math(math) => {
@@ -451,21 +528,34 @@ impl<'f> Paginator<'f> {
             }
             BlockKind::Rule => {
                 self.commit_margin();
-                let color = text_color(style);
-                let rect = Rect {
-                    origin: Point::new(
-                        self.content.origin.x + inner_x,
-                        self.content.origin.y + self.y,
-                    ),
-                    size: Size::new(inner_w, 1.0),
-                };
-                self.pages.last_mut().unwrap().fragments.push(Fragment {
-                    rect,
-                    kind: FragmentKind::Rule { color },
-                    tag: crate::dom::node_tag(block.node),
+                // Its border is what shows, or its ground if it has a height.
+                let line = box_decoration_of(style).and_then(|d| {
+                    let edge = d.border_widths.top.max(d.border_widths.bottom);
+                    let ground = d
+                        .background
+                        .map(|c| (c, length_px(&style.get_position().height)));
+                    match (edge > 0.0, ground) {
+                        (true, _) => Some((d.border_color, edge)),
+                        (_, Some((color, Some(height)))) if height > 0.0 => Some((color, height)),
+                        _ => None,
+                    }
                 });
-                self.y += 1.0;
-                self.placed_on_page += 1;
+                if let Some((color, thickness)) = line {
+                    let rect = Rect {
+                        origin: Point::new(
+                            self.content.origin.x + inner_x,
+                            self.content.origin.y + self.y,
+                        ),
+                        size: Size::new(inner_w, thickness.clamp(1.0, 12.0)),
+                    };
+                    self.pages.last_mut().unwrap().fragments.push(Fragment {
+                        rect,
+                        kind: FragmentKind::Rule { color },
+                        tag: crate::dom::node_tag(block.node),
+                    });
+                    self.y += rect.size.h;
+                    self.placed_on_page += 1;
+                }
             }
         }
 
@@ -483,8 +573,8 @@ impl<'f> Paginator<'f> {
                 start_page,
                 start_index,
                 start_y,
-                x + margin_left,
-                (width - margin_left - margin_right).max(1.0),
+                outer.0,
+                outer.1,
                 crate::dom::node_tag(block.node),
             );
         }
@@ -600,10 +690,9 @@ impl<'f> Paginator<'f> {
     /// composed after pagination (`resolve_filters`), because CSS filters
     /// the whole element, ground included; the fragment is then pointed at
     /// that copy, and a border is not painted under it.
-    fn push_image(&mut self, block: &BlockBox, rect: Rect) {
-        let tag = crate::dom::node_tag(block.node);
-        let decoration = box_decoration_of(&block.style);
-        let filters = image_filters(&block.style);
+    fn push_image(&mut self, style: &ComputedValues, tag: u64, rect: Rect) {
+        let decoration = box_decoration_of(style);
+        let filters = image_filters(style);
         let page = self.pages.last_mut().unwrap();
         if filters.is_empty() {
             if let Some(decoration) = decoration {
@@ -627,33 +716,33 @@ impl<'f> Paginator<'f> {
         });
     }
 
-    /// Place a replaced image block: scaled to fit the content width and
-    /// page height, kept whole (an image never splits across pages), and
-    /// centered horizontally.
-    fn place_image(&mut self, block: &BlockBox, width: u32, height: u32, x: f32, inner_w: f32) {
-        if width == 0 || height == 0 {
+    /// Place a replaced image block: as large as its style asks, scaled to
+    /// fit the content width and page height, kept whole (an image never
+    /// splits across pages), and centered unless its text is aligned to a
+    /// side.
+    fn place_image(&mut self, block: &BlockBox, size: &ImageSize, x: f32, inner_w: f32) {
+        let Some((w, h)) = image_size(&block.style, size, Some(inner_w), self.content.size.h)
+        else {
             return;
-        }
+        };
         self.commit_margin();
-        let mut w = (width as f32).min(inner_w);
-        let mut h = height as f32 * w / width as f32;
-        let max_h = self.content.size.h;
-        if h > max_h {
-            w *= max_h / h;
-            h = max_h;
-        }
         if h > self.remaining() + 0.01 && !self.at_page_top() {
             self.new_page_keeping();
         }
-        let x_center = x + (inner_w - w) / 2.0;
+        use style::values::computed::text::TextAlign;
+        let left = match block.style.clone_text_align() {
+            TextAlign::Left | TextAlign::MozLeft => 0.0,
+            TextAlign::Right | TextAlign::MozRight => inner_w - w,
+            _ => (inner_w - w) / 2.0,
+        };
         let rect = Rect {
             origin: Point::new(
-                self.content.origin.x + x_center,
+                self.content.origin.x + x + left,
                 self.content.origin.y + self.y,
             ),
             size: Size::new(w, h),
         };
-        self.push_image(block, rect);
+        self.push_image(&block.style, crate::dom::node_tag(block.node), rect);
         self.y += h;
         self.placed_on_page += 1;
     }
@@ -672,9 +761,6 @@ impl<'f> Paginator<'f> {
         x: f32,
         inner_w: f32,
     ) {
-        use formulary::Item;
-        let to_rgba = |c: formulary::Color| chapbook_core::Rgba::new(c.r, c.g, c.b, c.a);
-
         let (width, height) = (math.width, math.ascent + math.descent);
         if width <= 0.0 || height <= 0.0 {
             return;
@@ -688,78 +774,6 @@ impl<'f> Paginator<'f> {
         if h > self.remaining() + 0.01 && !self.at_page_top() {
             self.new_page_keeping();
         }
-        let fallback_color = text_color(&block.style);
-        let mut runs: Vec<GlyphRun> = Vec::new();
-        let mut decorations: Vec<Decoration> = Vec::new();
-        for item in &math.items {
-            match *item {
-                Item::Glyph {
-                    id,
-                    x: gx,
-                    y: gy,
-                    size,
-                    advance,
-                    color,
-                    // `prepare` refused any layout with a mirrored glyph.
-                    mirrored: _,
-                } => {
-                    let advance = advance * scale;
-                    let color = color.map(to_rgba).unwrap_or(fallback_color);
-                    let size = size * scale;
-                    let glyph = Glyph {
-                        id: id.0,
-                        x: gx * scale,
-                        y: gy * scale,
-                        advance,
-                        locator: math.locator,
-                        // formulary lays out left to right, and `prepare`
-                        // already refused any formula with a mirrored glyph.
-                        rtl: false,
-                    };
-                    match runs.last_mut() {
-                        Some(run) if run.font_size == size && run.color == color => {
-                            run.glyphs.push(glyph);
-                        }
-                        _ => runs.push(GlyphRun {
-                            font: math.font,
-                            font_size: size,
-                            font_weight: 400,
-                            color,
-                            glyphs: vec![glyph],
-                        }),
-                    }
-                }
-                Item::Rule {
-                    x: rx,
-                    y: ry,
-                    w: rw,
-                    h: rh,
-                    color,
-                } => decorations.push(Decoration {
-                    x: rx * scale,
-                    width: rw * scale,
-                    y: (math.ascent + ry) * scale,
-                    thickness: rh * scale,
-                    color: color.map(to_rgba).unwrap_or(fallback_color),
-                }),
-                Item::Background {
-                    x: rx,
-                    y: ry,
-                    w: rw,
-                    h: rh,
-                    color,
-                } => decorations.push(Decoration {
-                    x: rx * scale,
-                    width: rw * scale,
-                    y: (math.ascent + ry) * scale,
-                    thickness: rh * scale,
-                    color: to_rgba(color),
-                }),
-                // `Item` is non-exhaustive; an unknown future item kind
-                // simply does not draw.
-                _ => {}
-            }
-        }
         let rect = Rect {
             origin: Point::new(
                 self.content.origin.x + x + (inner_w - w) / 2.0,
@@ -769,13 +783,7 @@ impl<'f> Paginator<'f> {
         };
         self.pages.last_mut().unwrap().fragments.push(Fragment {
             rect,
-            kind: FragmentKind::Line(LineFragment {
-                baseline: math.ascent * scale,
-                runs,
-                decorations,
-                text: math.text.clone(),
-                locator_start: math.locator,
-            }),
+            kind: FragmentKind::Line(math_line(math, scale, text_color(&block.style))),
             tag: crate::dom::node_tag(block.node),
         });
         self.y += h.min(self.content.size.h);
@@ -788,15 +796,11 @@ impl<'f> Paginator<'f> {
     fn place_float_image(
         &mut self,
         block: &BlockBox,
-        iw: u32,
-        ih: u32,
+        size: &ImageSize,
         x: f32,
         width: f32,
         side: FloatSide,
     ) {
-        if iw == 0 || ih == 0 {
-            return;
-        }
         let m = block.style.get_margin();
         let (mt, mb, ml, mr) = (
             resolve_margin(&m.margin_top, width),
@@ -804,21 +808,16 @@ impl<'f> Paginator<'f> {
             resolve_margin(&m.margin_left, width),
             resolve_margin(&m.margin_right, width),
         );
-        let mut w = (iw as f32).min((width - ml - mr).max(1.0));
-        let mut h = ih as f32 * w / iw as f32;
-        let max_h = (self.content.size.h - mt - mb).max(1.0);
-        if h > max_h {
-            w *= max_h / h;
-            h = max_h;
-        }
+        let room = (
+            (width - ml - mr).max(1.0),
+            (self.content.size.h - mt - mb).max(1.0),
+        );
+        let Some((w, h)) = image_size(&block.style, size, Some(room.0), room.1) else {
+            return;
+        };
         // The float's top aligns with where following flow content would
         // start (pending margin included, but left uncommitted for it).
-        let mut y0 = self.y
-            + if self.at_page_top() {
-                0.0
-            } else {
-                self.pending_margin
-            };
+        let mut y0 = self.y + self.margin_due();
         // A second float on the same side stacks below the first.
         let same_side = match side {
             FloatSide::Left => &self.float_left,
@@ -842,7 +841,7 @@ impl<'f> Paginator<'f> {
             ),
             size: Size::new(w, h),
         };
-        self.push_image(block, rect);
+        self.push_image(&block.style, crate::dom::node_tag(block.node), rect);
         self.placed_on_page += 1;
         let band = FloatBand {
             width: ml + w + mr,
@@ -854,13 +853,20 @@ impl<'f> Paginator<'f> {
         }
     }
 
-    /// Place a floated non-replaced block (an aside, a pull quote) with an
-    /// explicit CSS width: its content is laid out in a detached
-    /// sub-paginator the width of the float's margin box, then the
+    /// Place a floated non-replaced block (an aside, a pull quote, a dropped
+    /// initial) with a content box `w` wide: its content is laid out in a
+    /// detached sub-paginator the width of the float's margin box, then the
     /// fragments are translated to the float position and an exclusion
-    /// band is registered. A float taller than a page truncates at the
-    /// first sub-page (documented degradation).
-    fn place_float_block(&mut self, block: &BlockBox, x: f32, cw: f32, w: f32, side: FloatSide) {
+    /// band is registered. `false` for one taller than a page, which has to
+    /// break and so can't float.
+    fn place_float_block(
+        &mut self,
+        block: &BlockBox,
+        x: f32,
+        cw: f32,
+        w: f32,
+        side: FloatSide,
+    ) -> bool {
         let style = &block.style;
         let m = style.get_margin();
         let (mt, mb, ml, mr) = (
@@ -894,8 +900,11 @@ impl<'f> Paginator<'f> {
         };
         let mut sub = Paginator::new(&mut *self.fonts, sub_metrics);
         sub.in_float = true;
-        sub.place_block(block, 0.0, margin_box_w);
+        sub.place_block_in(block, 0.0, margin_box_w, false);
         let (mut sub_pages, _, sub_pending) = sub.finish();
+        if sub_pages.len() > 1 {
+            return false;
+        }
         self.pending_filters.extend(sub_pending);
         let fragments = std::mem::take(&mut sub_pages[0].fragments);
         let height = fragments
@@ -903,15 +912,10 @@ impl<'f> Paginator<'f> {
             .map(|f| f.rect.origin.y + f.rect.size.h)
             .fold(0.0f32, f32::max);
         if fragments.is_empty() || height <= 0.0 {
-            return;
+            return true;
         }
 
-        let mut y0 = self.y
-            + if self.at_page_top() {
-                0.0
-            } else {
-                self.pending_margin
-            };
+        let mut y0 = self.y + self.margin_due();
         let same_side = match side {
             FloatSide::Left => &self.float_left,
             FloatSide::Right => &self.float_right,
@@ -931,8 +935,8 @@ impl<'f> Paginator<'f> {
             fragment.rect.origin.x += self.content.origin.x + x_pos;
             fragment.rect.origin.y += self.content.origin.y + y0 + mt;
             if let FragmentKind::Line(line) = &fragment.kind {
-                let page_loc = self.page_locators.last_mut().unwrap();
-                *page_loc = (*page_loc).min(line.locator_start);
+                let (start, end) = (line.locator_start, line_end(&line.runs));
+                self.note_text(start, end);
             }
             self.pages.last_mut().unwrap().fragments.push(fragment);
             self.placed_on_page += 1;
@@ -945,6 +949,39 @@ impl<'f> Paginator<'f> {
             FloatSide::Left => self.float_left = Some(band),
             FloatSide::Right => self.float_right = Some(band),
         }
+        true
+    }
+
+    /// The width a block needs for none of its lines to wrap: what one that
+    /// floats without a width of its own shrinks to.
+    fn longest_line(&mut self, block: &BlockBox, containing: f32) -> f32 {
+        match &block.kind {
+            BlockKind::Inline(inline) => self.longest_of(inline, &block.style),
+            BlockKind::Container(children) => children.iter().fold(0.0, |most, child| {
+                let inside = explicit_width_px(&child.style, containing)
+                    .unwrap_or_else(|| self.longest_line(child, containing));
+                let (m, p) = (child.style.get_margin(), child.style.get_padding());
+                let around = match child.anonymous {
+                    true => 0.0,
+                    false => {
+                        resolve_margin(&m.margin_left, containing)
+                            + resolve_margin(&m.margin_right, containing)
+                            + resolve_padding(&p.padding_left, containing)
+                            + resolve_padding(&p.padding_right, containing)
+                    }
+                };
+                most.max(inside + around)
+            }),
+            BlockKind::Image(size) => {
+                image_size(&block.style, size, Some(containing), self.content.size.h)
+                    .map_or(0.0, |(w, _)| w)
+            }
+            _ => containing,
+        }
+    }
+
+    fn longest_of(&mut self, inline: &InlineContent, style: &ComputedValues) -> f32 {
+        self.measure_width(inline, style, f32::MAX, Wrap::None)
     }
 
     /// `clear`: move the cursor below the named floats' bottom edges.
@@ -1039,7 +1076,7 @@ impl<'f> Paginator<'f> {
                 indent_pending = 0.0;
                 let probe = self.shape_inline(&content, &block.style, avail - indent);
                 let Some(first) = probe.first() else { return };
-                if self.y + first.height > edge + 0.01 {
+                if !is_beside(self.y, first.height, edge) {
                     // The indented first line doesn't fit beside the float;
                     // drop below and re-run with the indent restored.
                     indent_pending = indent;
@@ -1078,7 +1115,7 @@ impl<'f> Paginator<'f> {
             let mut used = 0.0f32;
             let mut take = 0usize;
             for line in &lines {
-                if self.y + used + line.height > edge + 0.01 {
+                if !is_beside(self.y + used, line.height, edge) {
                     break;
                 }
                 used += line.height;
@@ -1125,6 +1162,8 @@ impl<'f> Paginator<'f> {
         // slower — cosmic-text shapes per buffer line (per paragraph)
         // regardless, so it saved only materialization while costing
         // one-line paragraphs a second full shape.
+        // A negative one hangs: the first line starts further out than the
+        // others, as in an index.
         let indent = indent.min(width * 0.8);
         let probe = self.shape_inline(inline, block_style, width - indent);
         let needs_split = probe.len() > 1
@@ -1158,10 +1197,17 @@ impl<'f> Paginator<'f> {
     }
 
     fn commit_margin(&mut self) {
-        if !self.at_page_top() {
-            self.y += self.pending_margin;
-        }
+        self.y += self.margin_due();
         self.pending_margin = 0.0;
+    }
+
+    /// What of the pending margin counts here.
+    fn margin_due(&self) -> f32 {
+        if self.at_page_top() && !self.is_opening {
+            0.0
+        } else {
+            self.pending_margin
+        }
     }
 
     fn shape_inline(
@@ -1170,6 +1216,16 @@ impl<'f> Paginator<'f> {
         block_style: &ComputedValues,
         width: f32,
     ) -> Vec<ShapedLine> {
+        self.shape_wrapped(inline, block_style, width, Wrap::WordOrGlyph)
+    }
+
+    fn shape_wrapped(
+        &mut self,
+        inline: &InlineContent,
+        block_style: &ComputedValues,
+        width: f32,
+        wrap: Wrap,
+    ) -> Vec<ShapedLine> {
         if inline.runs.is_empty() {
             return Vec::new();
         }
@@ -1177,16 +1233,34 @@ impl<'f> Paginator<'f> {
             font_size: font_size_px(block_style),
             line_height: line_height_px(block_style),
         };
-        let mut buffer = Buffer::new(self.fonts, metrics);
-        buffer.set_size(Some(width), None);
-        buffer.set_wrap(Wrap::WordOrGlyph);
-
-        let default_attrs = attrs_for(block_style, 0);
-        let spans = inline
+        // How wide a no-break space is where an image stands in for one.
+        let gaps: Vec<f32> = inline
             .runs
             .iter()
-            .enumerate()
-            .map(|(i, run)| (run.text.as_str(), attrs_for(&run.style, i)));
+            .map(|run| {
+                if run.inset.is_some() {
+                    self.space_of(&run.style)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut buffer = Buffer::new(self.fonts, metrics);
+        buffer.set_size((width < f32::MAX).then_some(width), None);
+        buffer.set_wrap(wrap);
+
+        let strut = metrics.line_height;
+        let default_attrs = attrs_for(block_style, 0, 1.0, strut, &self.installed);
+        let installed = &self.installed;
+        let spans = inline.runs.iter().enumerate().map(|(i, run)| {
+            let mut attrs = attrs_for(&run.style, i, run.scale, strut, installed);
+            if let Some(inset) = &run.inset {
+                let size = font_size_px(&run.style);
+                attrs = attrs.letter_spacing((inset.width - gaps[i]) / size);
+                attrs.text_decoration = Default::default();
+            }
+            (run.text.as_str(), attrs)
+        });
         buffer.set_rich_text(
             spans,
             &default_attrs,
@@ -1228,11 +1302,22 @@ impl<'f> Paginator<'f> {
         for run in buffer.layout_runs() {
             let mut glyph_runs: Vec<GlyphRun> = Vec::new();
             let mut spaces: Vec<(usize, usize)> = Vec::new();
+            let mut insets: Vec<LineInset> = Vec::new();
             let mut text_start = usize::MAX;
             let mut text_end = 0usize;
             for glyph in run.glyphs {
                 text_start = text_start.min(glyph.start);
                 text_end = text_end.max(glyph.end);
+                let source = &inline.runs[glyph.metadata.min(inline.runs.len() - 1)];
+                if let Some(inset) = source.inset.clone() {
+                    let style = source.style.clone();
+                    insets.push(LineInset {
+                        x: glyph.x,
+                        rise: source.rise,
+                        inset,
+                        style,
+                    });
+                }
                 let color = glyph
                     .color_opt
                     .map(|c| chapbook_core::Rgba::new(c.r(), c.g(), c.b(), c.a()))
@@ -1240,18 +1325,22 @@ impl<'f> Paginator<'f> {
                 let g = Glyph {
                     id: glyph.glyph_id,
                     x: glyph.x + glyph.x_offset,
-                    y: glyph.y - glyph.y_offset,
+                    y: glyph.y - glyph.y_offset - source.rise,
                     advance: glyph.w,
                     locator: locator_at(run.line_i, glyph.start),
                     rtl: glyph.level.is_rtl(),
                 };
+                let slanted = glyph
+                    .cache_key_flags
+                    .contains(cosmic_text::CacheKeyFlags::FAKE_ITALIC);
                 let is_space = run.text.get(glyph.start..glyph.end) == Some(" ");
                 match glyph_runs.last_mut() {
                     Some(last)
                         if last.font == glyph.font_id
                             && last.font_size == glyph.font_size
                             && last.font_weight == glyph.font_weight.0
-                            && last.color == color =>
+                            && last.color == color
+                            && last.slanted == slanted =>
                     {
                         last.glyphs.push(g);
                     }
@@ -1259,6 +1348,7 @@ impl<'f> Paginator<'f> {
                         font: glyph.font_id,
                         font_size: glyph.font_size,
                         font_weight: glyph.font_weight.0,
+                        slanted,
                         color,
                         glyphs: vec![g],
                     }),
@@ -1297,6 +1387,9 @@ impl<'f> Paginator<'f> {
                 .flat_map(|r| r.glyphs.iter().map(|g| g.x))
                 .fold(f32::INFINITY, f32::min);
             let x_min = if x_min.is_finite() { x_min } else { 0.0 };
+            for inset in &mut insets {
+                inset.x -= x_min;
+            }
             for run_mut in &mut glyph_runs {
                 for g in &mut run_mut.glyphs {
                     g.x -= x_min;
@@ -1321,12 +1414,13 @@ impl<'f> Paginator<'f> {
                     .unwrap_or(fallback_color);
                 // Font size lives on the span, not the metrics data.
                 let size = span.font_size;
+                let rise = inline.runs.get(first.metadata).map_or(0.0, |r| r.rise);
                 let mut push = |metrics: cosmic_text::DecorationMetrics| {
                     let thickness = (metrics.thickness * size).max(1.0);
                     decorations.push(Decoration {
                         x: x0,
                         width: (x1 - x0).max(0.0),
-                        y: baseline - metrics.offset * size,
+                        y: baseline - rise - metrics.offset * size,
                         thickness,
                         color,
                     });
@@ -1351,13 +1445,50 @@ impl<'f> Paginator<'f> {
                 line_index: run.line_i,
                 byte_end: if text_end >= text_start { text_end } else { 0 },
                 spaces,
+                insets,
             };
+            // One taller than the line's own room makes more.
+            let over = line
+                .insets
+                .iter()
+                .map(|i| i.rise + i.inset.over)
+                .fold(0.0, f32::max);
+            let under = line
+                .insets
+                .iter()
+                .map(|i| i.inset.under - i.rise)
+                .fold(0.0, f32::max);
+            let (more_over, more_under) = (
+                (over - line.baseline).max(0.0),
+                (under - (line.height - line.baseline)).max(0.0),
+            );
+            line.height += more_over + more_under;
+            line.baseline += more_over;
+            line.decorations.iter_mut().for_each(|d| d.y += more_over);
             if ends_at_soft_hyphen {
                 self.append_hyphen(&mut line, width);
             }
             lines.push(line);
         }
         lines
+    }
+
+    /// How wide a no-break space is in a style's font.
+    fn space_of(&mut self, style: &ComputedValues) -> f32 {
+        let size = font_size_px(style);
+        let mut buffer = Buffer::new(
+            self.fonts,
+            Metrics {
+                font_size: size,
+                line_height: size,
+            },
+        );
+        let mut attrs = attrs_for(style, 0, 1.0, 0.0, &self.installed);
+        attrs.letter_spacing_opt = None;
+        buffer.set_rich_text([("\u{A0}", attrs.clone())], &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(self.fonts, false);
+        let width = buffer.layout_runs().next().map_or(0.0, |line| line.line_w);
+        width
     }
 
     /// Append a visible hyphen glyph to a line that broke at a soft hyphen.
@@ -1519,8 +1650,8 @@ impl<'f> Paginator<'f> {
                 ),
                 size: Size::new(line.width, line.height),
             };
-            let page_loc = self.page_locators.last_mut().unwrap();
-            *page_loc = (*page_loc).min(line.locator_start);
+            self.note_text(line.locator_start, line_end(&line.runs));
+            self.push_insets(line, rect.origin);
             self.pages.last_mut().unwrap().fragments.push(Fragment {
                 rect,
                 kind: FragmentKind::Line(LineFragment {
@@ -1536,6 +1667,222 @@ impl<'f> Paginator<'f> {
             self.placed_on_page += 1;
         }
     }
+
+    /// Text from `start` is on this page. A blank line has none, and `end`
+    /// is nothing then.
+    fn note_text(&mut self, start: u32, end: Option<u32>) {
+        let Some(end) = end else { return };
+        let page = self.page_locators.last_mut().unwrap();
+        *page = (*page).min(start);
+        self.text_end = self.text_end.max(end);
+    }
+
+    /// The images and formulas that stand in a line at `origin`.
+    fn push_insets(&mut self, line: &ShapedLine, origin: Point) {
+        for LineInset {
+            x,
+            rise,
+            inset,
+            style,
+        } in &line.insets
+        {
+            let top = origin.y + line.baseline - rise - inset.over;
+            let rect = Rect {
+                origin: Point::new(origin.x + x, top),
+                size: Size::new(inset.width, inset.over + inset.under),
+            };
+            match &inset.kind {
+                InsetKind::Image { tag } => self.push_image(style, *tag, rect),
+                #[cfg(feature = "mathml")]
+                InsetKind::Math(math) => {
+                    let line = math_line(math, 1.0, text_color(style));
+                    let kind = FragmentKind::Line(line);
+                    self.pages
+                        .last_mut()
+                        .unwrap()
+                        .fragments
+                        .push(Fragment { rect, kind, tag: 0 });
+                }
+            }
+        }
+    }
+}
+
+/// A formula as an ordinary line: glyph runs on the math face, with its
+/// rules and backgrounds as decorations.
+#[cfg(feature = "mathml")]
+fn math_line(math: &crate::mathml::PreparedMath, scale: f32, fallback_color: Rgba) -> LineFragment {
+    use formulary::Item;
+    let to_rgba = |c: formulary::Color| chapbook_core::Rgba::new(c.r, c.g, c.b, c.a);
+    let mut runs: Vec<GlyphRun> = Vec::new();
+    let mut decorations: Vec<Decoration> = Vec::new();
+    for item in &math.items {
+        match *item {
+            Item::Glyph {
+                id,
+                x: gx,
+                y: gy,
+                size,
+                advance,
+                color,
+                // `prepare` refused any layout with a mirrored glyph.
+                mirrored: _,
+            } => {
+                let advance = advance * scale;
+                let color = color.map(to_rgba).unwrap_or(fallback_color);
+                let size = size * scale;
+                let glyph = Glyph {
+                    id: id.0,
+                    x: gx * scale,
+                    y: gy * scale,
+                    advance,
+                    locator: math.locator,
+                    // formulary lays out left to right, and `prepare`
+                    // already refused any formula with a mirrored glyph.
+                    rtl: false,
+                };
+                match runs.last_mut() {
+                    Some(run) if run.font_size == size && run.color == color => {
+                        run.glyphs.push(glyph);
+                    }
+                    _ => runs.push(GlyphRun {
+                        font: math.font,
+                        font_size: size,
+                        font_weight: 400,
+                        slanted: false,
+                        color,
+                        glyphs: vec![glyph],
+                    }),
+                }
+            }
+            Item::Rule {
+                x: rx,
+                y: ry,
+                w: rw,
+                h: rh,
+                color,
+            } => decorations.push(Decoration {
+                x: rx * scale,
+                width: rw * scale,
+                y: (math.ascent + ry) * scale,
+                thickness: rh * scale,
+                color: color.map(to_rgba).unwrap_or(fallback_color),
+            }),
+            Item::Background {
+                x: rx,
+                y: ry,
+                w: rw,
+                h: rh,
+                color,
+            } => decorations.push(Decoration {
+                x: rx * scale,
+                width: rw * scale,
+                y: (math.ascent + ry) * scale,
+                thickness: rh * scale,
+                color: to_rgba(color),
+            }),
+            // `Item` is non-exhaustive; an unknown future item kind
+            // simply does not draw.
+            _ => {}
+        }
+    }
+    LineFragment {
+        baseline: math.ascent * scale,
+        runs,
+        decorations,
+        text: math.text.clone(),
+        locator_start: math.locator,
+    }
+}
+
+/// Just past the last character of a line, if it has any.
+fn line_end(runs: &[GlyphRun]) -> Option<u32> {
+    runs.iter()
+        .flat_map(|r| &r.glyphs)
+        .map(|g| g.locator + 1)
+        .max()
+}
+
+/// Whether a line is beside a float that ends at `edge`: it overlaps it by
+/// more than a sliver. A dropped initial is made to end where a line does,
+/// but not to the pixel with another font or line height.
+fn is_beside(top: f32, height: f32, edge: f32) -> bool {
+    edge - top > height * 0.3
+}
+
+/// How large an image is shown: what its style asks for, else its
+/// attributes, else its pixels, and no larger than the room there is. An
+/// unknown width of the room leaves out what's a share of it.
+pub(crate) fn image_size(
+    style: &ComputedValues,
+    size: &ImageSize,
+    room_w: Option<f32>,
+    room_h: f32,
+) -> Option<(f32, f32)> {
+    if size.width == 0 || size.height == 0 {
+        return None;
+    }
+    let ratio = size.width as f32 / size.height as f32;
+    let position = style.get_position();
+    // A share of a height nobody knows is no height, except of the page's.
+    let height = length_px(&position.height)
+        .or_else(|| (room_w.is_some() && size_is_whole(&position.height)).then_some(room_h));
+    let width = match room_w {
+        Some(room) => explicit_width_px(style, room),
+        None => length_px(&position.width),
+    };
+    let (width, height) = match (width, height) {
+        (None, None) => size.asked,
+        said => said,
+    };
+    let (mut w, mut h) = match (width, height) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, w / ratio),
+        (None, Some(h)) => (h * ratio, h),
+        (None, None) => (size.width as f32, size.height as f32),
+    };
+    let most_w = max_size_px(&position.max_width, room_w.unwrap_or(f32::INFINITY));
+    let most_h = max_size_px(&position.max_height, room_h);
+    let limits = [(most_w, w), (room_w, w), (most_h, h), (Some(room_h), h)];
+    let scale = limits
+        .iter()
+        .filter_map(|(most, is)| Some((*most)? / is.max(0.01)))
+        .fold(1.0f32, f32::min);
+    (w, h) = (w * scale, h * scale);
+    (w >= 0.5 && h >= 0.5 && w.is_finite() && h.is_finite()).then_some((w, h))
+}
+
+/// A size that's a length, and not a share of something or `auto`.
+fn length_px(size: &style::values::computed::Size) -> Option<f32> {
+    use style::values::generics::length::GenericSize;
+    match size {
+        GenericSize::LengthPercentage(lp) => lp.0.to_length().map(|l| l.px()),
+        _ => None,
+    }
+}
+
+fn size_is_whole(size: &style::values::computed::Size) -> bool {
+    use style::values::generics::length::GenericSize;
+    match size {
+        GenericSize::LengthPercentage(lp) => lp.0.to_percentage().is_some_and(|p| p.0 >= 0.95),
+        _ => false,
+    }
+}
+
+fn max_size_px(size: &style::values::computed::MaxSize, containing: f32) -> Option<f32> {
+    use style::values::generics::length::GenericMaxSize;
+    match size {
+        GenericMaxSize::LengthPercentage(lp) if containing.is_finite() => {
+            Some(resolve_lp(&lp.0, containing))
+        }
+        GenericMaxSize::LengthPercentage(lp) => lp.0.to_length().map(|l| l.px()),
+        _ => None,
+    }
+    .filter(|most| *most > 0.5)
+}
+
+fn is_auto(margin: &style::values::computed::length::Margin) -> bool {
+    matches!(margin, style::values::generics::length::GenericMargin::Auto)
 }
 
 fn resolve_lp(lp: &LengthPercentage, containing: f32) -> f32 {
@@ -1560,12 +1907,11 @@ fn resolve_padding(
 
 fn text_indent_px(style: &ComputedValues, containing: f32) -> f32 {
     let indent = &style.get_inherited_text().text_indent;
-    // `hanging` / `each-line` keywords unsupported; negative indents clamp
-    // to zero (they would escape the content box).
+    // `hanging` / `each-line` keywords unsupported.
     if indent.hanging || indent.each_line {
         return 0.0;
     }
-    resolve_lp(&indent.length, containing).max(0.0)
+    resolve_lp(&indent.length, containing)
 }
 
 /// Byte offset (within the concatenation of `inline`'s runs) where buffer
@@ -1615,14 +1961,14 @@ fn split_inline(inline: &InlineContent, split_byte: usize) -> (InlineContent, In
                 first.runs.push(crate::boxtree::InlineRun {
                     text: a_text.to_string(),
                     offsets: a_off.to_vec(),
-                    style: run.style.clone(),
+                    ..run.clone()
                 });
             }
             if !b_text.is_empty() {
                 rest.runs.push(crate::boxtree::InlineRun {
                     text: b_text.to_string(),
                     offsets: b_off.to_vec(),
-                    style: run.style.clone(),
+                    ..run.clone()
                 });
             }
         }
@@ -1759,8 +2105,10 @@ impl Paginator<'_> {
             for cell in &row.cells {
                 let chrome = cell_chrome(&cell.style, width);
                 let extras = chrome.left + chrome.right;
-                let min_content = self.measure_width(&cell.content, &cell.style, 1.0) + extras;
-                let max_content = self.measure_width(&cell.content, &cell.style, 1.0e9) + extras;
+                let min_content =
+                    self.measure_width(&cell.content, &cell.style, 1.0, Wrap::Word) + extras;
+                let max_content =
+                    self.measure_width(&cell.content, &cell.style, f32::MAX, Wrap::None) + extras;
                 let col = cell.col.min(columns - 1);
                 let span = cell.colspan.min(columns - col);
                 // Distribute a spanning cell's demand evenly over its columns.
@@ -1794,7 +2142,9 @@ impl Paginator<'_> {
                 col_max.clone()
             }
         } else if sum_min >= target {
-            col_min.clone() // overflow allowed
+            // Not enough room even for the longest words, so some break.
+            // Running off the page would lose them.
+            col_min.iter().map(|m| m * target / sum_min).collect()
         } else {
             // min + share of the slack proportional to (max - min).
             let slack = target - sum_min;
@@ -1954,8 +2304,8 @@ impl Paginator<'_> {
                         ),
                         size: Size::new(line.width, line.height),
                     };
-                    let page_loc = this.page_locators.last_mut().unwrap();
-                    *page_loc = (*page_loc).min(line.locator_start);
+                    this.note_text(line.locator_start, line_end(&line.runs));
+                    this.push_insets(line, rect.origin);
                     this.pages.last_mut().unwrap().fragments.push(Fragment {
                         rect,
                         kind: FragmentKind::Line(LineFragment {
@@ -2040,14 +2390,16 @@ impl Paginator<'_> {
     }
 
     /// Widest visual line of `content` when shaped at `probe_width` — the
-    /// min-content (probe ≈ 0) and max-content (probe ≈ ∞) measurement.
+    /// min-content (probe ≈ 0, whole words) and max-content (probe ≈ ∞)
+    /// measurement.
     fn measure_width(
         &mut self,
         content: &InlineContent,
         style: &ComputedValues,
         probe_width: f32,
+        wrap: Wrap,
     ) -> f32 {
-        self.shape_inline(content, style, probe_width)
+        self.shape_wrapped(content, style, probe_width, wrap)
             .iter()
             .map(|l| l.width)
             .fold(0.0, f32::max)
@@ -2092,6 +2444,9 @@ fn justify_line(line: &mut ShapedLine, target: f32) {
                 spaces.next();
             }
         }
+    }
+    for inset in &mut line.insets {
+        inset.x += add * space_xs.iter().filter(|x| **x < inset.x - 0.01).count() as f32;
     }
     for dec in &mut line.decorations {
         let before = space_xs.iter().filter(|x| **x < dec.x - 0.01).count();

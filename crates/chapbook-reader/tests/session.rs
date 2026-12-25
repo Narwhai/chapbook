@@ -23,8 +23,8 @@ fn epub_session_renders_navigates_and_selects() {
     // host's fonts, so this half asserts the shape of the result — it runs
     // from the heading into the paragraph below it — and the deterministic
     // half below asserts the exact text.
-    assert!(s.selection_begin(100.0, 70.0), "press must hit the heading");
-    s.selection_drag(400.0, 140.0);
+    assert!(s.selection_begin(100.0, 90.0), "press must hit the heading");
+    s.selection_drag(400.0, 165.0);
     let (start, end) = s.selected_range().expect("non-empty selection");
     assert!(end > start);
     let text = s.selected_text().expect("selection carries text");

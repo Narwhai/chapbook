@@ -283,8 +283,14 @@ impl Session {
         // Field access, not `unit_mut`: `epub` borrows `self.book` for
         // the rest of this function.
         self.units.entry(spine).or_default().links = Some(dom::links(&doc));
+        // `hyphens` is the sidecar's, which knows only the author's sheets.
+        let mut broken = Vec::new();
+        if self.settings.hyphenate {
+            broken.push("body { hyphens: auto; }".to_string());
+        }
+        broken.extend(sheets);
         let layout =
-            chapbook_layout::paginate(&doc, &sheets, metrics, &mut self.fonts, &mut images);
+            chapbook_layout::paginate(&doc, &broken, metrics, &mut self.fonts, &mut images);
         Some((layout, images))
     }
 }
@@ -345,6 +351,7 @@ fn push_hidden_text(
                     font: cosmic_text::fontdb::ID::dummy(),
                     font_size: rect.size.h,
                     font_weight: 400,
+                    slanted: false,
                     color: chapbook_core::Rgba::new(0, 0, 0, 0),
                     glyphs,
                 }],

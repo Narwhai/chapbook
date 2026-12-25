@@ -2,11 +2,10 @@
 //! contexts, per CSS 2.1 §9.2 (anonymous block boxes wrap inline runs that
 //! have block siblings).
 //!
-//! v1 degradations, per ARCHITECTURE.md: list items become plain blocks
-//! with a text marker; positioning is ignored; floats lay out for real
-//! (see `paginate`) except shrink-to-fit non-replaced floats, which stay
-//! in flow; images nested deeper than one level inside inline content are
-//! skipped. `::before`/`::after` emit string, `attr()`, and quote content
+//! v1 degradations, per ARCHITECTURE.md: positioning is ignored; floats lay
+//! out for real (see `paginate`). An image as tall as a few lines stands in
+//! its line when there is text beside it, and gets a block of its own
+//! otherwise, however deep in inline elements it is. `::before`/`::after` emit string, `attr()`, and quote content
 //! (`counter()`/`counters()` and images in `content` are skipped).
 
 use std::collections::HashMap;
@@ -34,24 +33,30 @@ pub struct BlockBox {
     /// so the container's `text-indent` applies to its first line (floats
     /// are out of flow and do not consume the indent).
     pub indent_first: bool,
+    /// A list item's number or bullet, on the box with its first line.
+    pub marker: Option<Marker>,
     pub kind: BlockKind,
+}
+
+/// What a list item is marked with.
+pub struct Marker {
+    pub content: InlineContent,
+    /// `list-style-position: inside`: part of the text, and not beside it.
+    pub is_inside: bool,
 }
 
 pub enum BlockKind {
     Container(Vec<BlockBox>),
     Inline(InlineContent),
-    /// A replaced image block (intrinsic size in CSS px).
-    Image {
-        width: u32,
-        height: u32,
-    },
+    /// A replaced image block.
+    Image(ImageSize),
     /// A horizontal rule.
     Rule,
     /// A real table grid (see `crate::table`).
     Table(Box<crate::table::TableBox>),
     /// A natively laid-out block `<math>` (see `crate::mathml`).
     #[cfg(feature = "mathml")]
-    Math(Box<crate::mathml::PreparedMath>),
+    Math(std::sync::Arc<crate::mathml::PreparedMath>),
 }
 
 /// One inline formatting context: styled text runs in document order, with
@@ -69,6 +74,64 @@ pub struct InlineRun {
     /// offset.
     pub offsets: Vec<u32>,
     pub style: ServoArc<ComputedValues>,
+    /// What the style's font size is multiplied by: capitals that stand in
+    /// for small ones are smaller than the rest.
+    pub scale: f32,
+    /// How far it is raised over the line's baseline, in CSS px.
+    pub rise: f32,
+    /// An image or formula that stands in the line. `text` is then one
+    /// character as wide as that, which isn't painted.
+    pub inset: Option<Inset>,
+}
+
+/// What stands in a line in place of text, in CSS px: how wide it is, and
+/// how far it goes over and under its own baseline.
+#[derive(Clone)]
+pub struct Inset {
+    pub width: f32,
+    pub over: f32,
+    pub under: f32,
+    pub kind: InsetKind,
+}
+
+#[derive(Clone)]
+pub enum InsetKind {
+    Image {
+        tag: u64,
+    },
+    #[cfg(feature = "mathml")]
+    Math(std::sync::Arc<crate::mathml::PreparedMath>),
+}
+
+/// What an image says about its size: how many pixels it has, and what its
+/// `width` and `height` attributes ask for.
+#[derive(Clone, Copy)]
+pub struct ImageSize {
+    pub width: u32,
+    pub height: u32,
+    pub asked: (Option<f32>, Option<f32>),
+}
+
+impl InlineRun {
+    pub fn new(style: ServoArc<ComputedValues>) -> Self {
+        InlineRun {
+            text: String::new(),
+            offsets: Vec::new(),
+            style,
+            scale: 1.0,
+            rise: 0.0,
+            inset: None,
+        }
+    }
+
+    /// Text that isn't the book's: all of it is at its element's offset.
+    pub fn generated(text: String, offset: u32, style: ServoArc<ComputedValues>) -> Self {
+        InlineRun {
+            offsets: vec![offset; text.chars().count()],
+            text,
+            ..InlineRun::new(style)
+        }
+    }
 }
 
 impl InlineContent {
@@ -76,11 +139,54 @@ impl InlineContent {
         self.runs.iter().all(|r| r.text.chars().all(|c| c == ' '))
     }
 
-    fn ends_with_space(&self) -> bool {
-        self.runs
-            .last()
-            .and_then(|r| r.text.chars().next_back())
-            .is_none_or(|c| c == ' ')
+    /// Whether a space that comes next would collapse: after another, and
+    /// at the start of a line.
+    pub(crate) fn ends_with_space(&self) -> bool {
+        self.last_char().is_none_or(|c| matches!(c, ' ' | '\n'))
+    }
+
+    pub(crate) fn ends_in_word(&self) -> bool {
+        self.last_char().is_some_and(char::is_alphanumeric)
+    }
+
+    fn last_char(&self) -> Option<char> {
+        self.runs.last().and_then(|r| r.text.chars().next_back())
+    }
+
+    /// Takes the first letter off, with the punctuation around it, as
+    /// `::first-letter` means it. What it was and where.
+    fn take_first_letter(&mut self) -> Option<(String, Vec<u32>)> {
+        let is_mark = |c: char| !c.is_alphanumeric() && !c.is_whitespace() && c != '\u{AD}';
+        let (mut letter, mut offsets) = (String::new(), Vec::new());
+        let mut has_letter = false;
+        let mut left = self.clone();
+        'runs: for run in &mut left.runs {
+            if run.inset.is_some() {
+                break;
+            }
+            while let Some(ch) = run.text.chars().next() {
+                let takes = match has_letter {
+                    true => is_mark(ch),
+                    false => is_mark(ch) || ch.is_alphanumeric() || letter.is_empty(),
+                };
+                if !takes {
+                    break 'runs;
+                }
+                has_letter |= ch.is_alphanumeric();
+                run.text.remove(0);
+                let offset = run.offsets.remove(0);
+                if !ch.is_whitespace() {
+                    letter.push(ch);
+                    offsets.push(offset);
+                }
+            }
+        }
+        if !has_letter {
+            return None;
+        }
+        left.runs.retain(|r| !r.text.is_empty());
+        *self = left;
+        Some((letter, offsets))
     }
 
     /// Drop leading collapsible spaces (used when re-shaping the remainder
@@ -191,31 +297,28 @@ fn build_block(input: &BoxTreeInput, node: NodeId, style: ServoArc<ComputedValue
                 frag,
                 anonymous: false,
                 indent_first: false,
+                marker: None,
                 kind: BlockKind::Table(Box::new(table)),
             };
         }
         // Cell-less table: fall through to ordinary block handling.
     }
 
-    // Determine content model: any block-level element child → container.
-    // Replaced children (img/hr) count too — they always hoist to their own
-    // block, so `<p><img/>text</p>` becomes a container instead of dropping
-    // the image (and a floated image can wrap its paragraph's text).
-    let has_block_child = doc.node(node).children.iter().any(|child| {
-        matches!(&doc.node(*child).data, NodeData::Element(_))
-            && (replaced_kind(input, *child).is_some()
-                || doc.primary_styles(*child).is_some_and(|s| {
-                    !matches!(display_of(&s), DisplayClass::Inline | DisplayClass::None)
-                }))
-    });
+    // Determine content model: anything that can't be in a line → container.
+    let has_block_child = doc
+        .node(node)
+        .children
+        .iter()
+        .any(|child| breaks_line(input, *child, &style));
 
-    let kind = if has_block_child {
+    let mut kind = if has_block_child {
         let mut children = Vec::new();
         let mut pending_inline = InlineContent::default();
         collect_container(
             input,
             node,
             &style,
+            0.0,
             &mut children,
             &mut pending_inline,
             node,
@@ -224,23 +327,14 @@ fn build_block(input: &BoxTreeInput, node: NodeId, style: ServoArc<ComputedValue
         // The container's text-indent belongs to its first in-flow line
         // box: mark the first non-floated child if it is an anonymous
         // inline (a hoisted floated image does not consume the indent).
-        for child in &mut children {
-            if !child.anonymous && child.style.get_box().float.is_floating() {
-                continue;
-            }
-            if child.anonymous {
-                child.indent_first = true;
-            }
-            break;
+        if let Some(first) = first_in_flow(&mut children) {
+            first.indent_first |= first.anonymous;
         }
         BlockKind::Container(children)
     } else {
         let mut inline = InlineContent::default();
-        if display_of(&style) == DisplayClass::ListItem {
-            push_marker(&mut inline, input, node, &style);
-        }
         push_generated(&mut inline, input, node, PseudoElement::Before);
-        collect_inline(input, node, &style, &mut inline);
+        collect_inline(input, node, &style, 0.0, &mut inline);
         push_generated(&mut inline, input, node, PseudoElement::After);
         inline.trim_trailing_space();
         if frag.hyphens_auto {
@@ -248,14 +342,234 @@ fn build_block(input: &BoxTreeInput, node: NodeId, style: ServoArc<ComputedValue
         }
         BlockKind::Inline(inline)
     };
+    if let Some(letter) = doc.pseudo_styles(node, PseudoElement::FirstLetter) {
+        kind = with_first_letter(kind, node, &style, letter);
+    }
 
-    BlockBox {
+    let mut block = BlockBox {
         node,
-        style,
         frag,
         anonymous: false,
         indent_first: false,
+        marker: None,
         kind,
+        style,
+    };
+    if display_of(&block.style) == DisplayClass::ListItem {
+        if let Some(marker) = marker_of(input, node, &block.style) {
+            mark(&mut block, marker);
+        }
+    }
+    block
+}
+
+/// Whether an element can't be in a line of text, so that its parent is
+/// made of blocks: it's one itself, or has one in it.
+fn breaks_line(input: &BoxTreeInput, node: NodeId, parent: &ComputedValues) -> bool {
+    let doc = input.doc;
+    let NodeData::Element(_) = &doc.node(node).data else {
+        return false;
+    };
+    let Some(style) = doc.primary_styles(node) else {
+        return false;
+    };
+    match display_of(&style) {
+        DisplayClass::None => false,
+        _ if replaced_kind(input, node).is_some() => {
+            inset_of(input, node, &style, parent).is_none()
+        }
+        DisplayClass::Block | DisplayClass::ListItem => true,
+        DisplayClass::Inline => doc
+            .node(node)
+            .children
+            .iter()
+            .any(|child| breaks_line(input, *child, &style)),
+    }
+}
+
+/// Whether there's a block-level element somewhere in an inline one.
+pub(crate) fn has_block_inside(input: &BoxTreeInput, node: NodeId) -> bool {
+    let doc = input.doc;
+    doc.descendants(node).filter(|id| *id != node).any(|id| {
+        matches!(&doc.node(id).data, NodeData::Element(_))
+            && doc.primary_styles(id).is_some_and(|s| {
+                !matches!(display_of(&s), DisplayClass::Inline | DisplayClass::None)
+            })
+    })
+}
+
+/// An image or a formula that belongs in its line: not floated, with text
+/// beside it, and an image no taller than a few lines.
+fn inset_of(
+    input: &BoxTreeInput,
+    node: NodeId,
+    style: &ComputedValues,
+    parent: &ComputedValues,
+) -> Option<Inset> {
+    use crate::paginate::image_size;
+    let kind = replaced_kind(input, node)?;
+    let is_inline =
+        style.get_box().display.outside() == style::values::specified::box_::DisplayOutside::Inline;
+    if style.get_box().float.is_floating() || !is_inline {
+        return None;
+    }
+    let tag = crate::dom::node_tag(node);
+    match kind {
+        ReplacedKind::Rule => None,
+        ReplacedKind::Image => {
+            let size = natural_size(input, node)?;
+            let line = crate::style_to_attrs::line_height_px(parent);
+            // A share of the page's width can't be known here, and makes it large.
+            let (width, height) = image_size(style, &size, None, f32::INFINITY)?;
+            (height <= line * 2.5 && width <= line * 12.0 && has_text_beside(input, node))
+                .then_some(Inset {
+                    width,
+                    over: height,
+                    under: 0.0,
+                    kind: InsetKind::Image { tag },
+                })
+        }
+        #[cfg(feature = "mathml")]
+        ReplacedKind::Math => {
+            let math = input.math.get(tag)?;
+            (!math.is_block && has_text_beside(input, node)).then(|| Inset {
+                width: math.width,
+                over: math.ascent,
+                under: math.descent,
+                kind: InsetKind::Math(math.clone()),
+            })
+        }
+    }
+}
+
+/// Whether an element's lines have text in them too. What's in a block
+/// beside it is in lines of its own.
+fn has_text_beside(input: &BoxTreeInput, node: NodeId) -> bool {
+    let doc = input.doc;
+    let is_inline = |id: NodeId| {
+        doc.primary_styles(id)
+            .is_some_and(|s| display_of(&s) == DisplayClass::Inline)
+    };
+    let mut block = node;
+    while let Some(parent) = doc.node(block).parent {
+        block = parent;
+        if !is_inline(block) {
+            break;
+        }
+    }
+    let mut left: Vec<NodeId> = doc.node(block).children.clone();
+    while let Some(id) = left.pop() {
+        // What a drawing or a formula says itself isn't beside it.
+        if id == node {
+            continue;
+        }
+        match &doc.node(id).data {
+            NodeData::Text(text) if text.chars().any(|c| !c.is_whitespace()) => return true,
+            NodeData::Element(_) if is_inline(id) => {
+                left.extend(doc.node(id).children.iter().copied())
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn natural_size(input: &BoxTreeInput, node: NodeId) -> Option<ImageSize> {
+    let (width, height) = input.images.dims(crate::dom::node_tag(node))?;
+    let asked = |name: &str| match &input.doc.node(node).data {
+        NodeData::Element(el) => {
+            let value = el
+                .attrs
+                .iter()
+                .find(|(q, _)| &*q.local == name)
+                .map(|(_, v)| v.trim())?;
+            value
+                .trim_end_matches("px")
+                .parse::<f32>()
+                .ok()
+                .filter(|v| *v > 0.0)
+        }
+        _ => None,
+    };
+    let asked = (asked("width"), asked("height"));
+    Some(ImageSize {
+        width,
+        height,
+        asked,
+    })
+}
+
+/// The first box that isn't floated.
+fn first_in_flow(children: &mut [BlockBox]) -> Option<&mut BlockBox> {
+    children
+        .iter_mut()
+        .find(|c| c.anonymous || !c.style.get_box().float.is_floating())
+}
+
+/// Gives a block's first letter its own style, and its own box if it floats
+/// beside the lines that follow.
+fn with_first_letter(
+    kind: BlockKind,
+    node: NodeId,
+    style: &ServoArc<ComputedValues>,
+    letter: ServoArc<ComputedValues>,
+) -> BlockKind {
+    let is_floating = letter.get_box().float.is_floating();
+    let split = |inline: &mut InlineContent| {
+        let (text, offsets) = inline.take_first_letter()?;
+        let mut taken = InlineContent::default();
+        crate::text_style::push_styled(&mut taken, &text, &offsets, &letter, 0.0);
+        if is_floating {
+            return Some(taken);
+        }
+        inline.runs.splice(0..0, taken.runs);
+        None
+    };
+    let plain =
+        |inline: InlineContent, style: &ServoArc<ComputedValues>, anonymous: bool| BlockBox {
+            node,
+            style: style.clone(),
+            frag: FragStyle::default(),
+            anonymous,
+            indent_first: anonymous,
+            marker: None,
+            kind: BlockKind::Inline(inline),
+        };
+    match kind {
+        BlockKind::Inline(mut inline) => match split(&mut inline) {
+            Some(first) => BlockKind::Container(vec![
+                plain(first, &letter, false),
+                plain(inline, style, true),
+            ]),
+            None => BlockKind::Inline(inline),
+        },
+        BlockKind::Container(mut children) => {
+            let at = children
+                .iter()
+                .position(|c| c.anonymous || !c.style.get_box().float.is_floating());
+            if let Some(at) = at.filter(|at| children[*at].anonymous) {
+                if let BlockKind::Inline(inline) = &mut children[at].kind {
+                    if let Some(first) = split(inline) {
+                        children.insert(at, plain(first, &letter, false));
+                    }
+                }
+            }
+            BlockKind::Container(children)
+        }
+        other => other,
+    }
+}
+
+/// Puts a list item's marker on the box with its first line.
+fn mark(block: &mut BlockBox, marker: Marker) {
+    match &mut block.kind {
+        BlockKind::Container(children) => {
+            if let Some(first) = first_in_flow(children) {
+                mark(first, marker);
+            }
+        }
+        BlockKind::Inline(_) if block.marker.is_none() => block.marker = Some(marker),
+        _ => {}
     }
 }
 
@@ -265,6 +579,7 @@ fn collect_container(
     input: &BoxTreeInput,
     node: NodeId,
     inherited_style: &ServoArc<ComputedValues>,
+    rise: f32,
     children: &mut Vec<BlockBox>,
     pending_inline: &mut InlineContent,
     anon_node: NodeId,
@@ -273,18 +588,20 @@ fn collect_container(
     for child in &doc.node(node).children {
         match &doc.node(*child).data {
             NodeData::Text(text) => {
-                append_collapsed(
+                crate::text_style::append(
                     pending_inline,
                     text,
                     input.locator.get(child).copied().unwrap_or(0),
-                    inherited_style.clone(),
+                    inherited_style,
+                    rise,
                 );
             }
             NodeData::Element(_) => {
                 let Some(style) = doc.primary_styles(*child) else {
                     continue;
                 };
-                if display_of(&style) != DisplayClass::None {
+                let is_block = breaks_line(input, *child, inherited_style);
+                if is_block && replaced_kind(input, *child).is_some() {
                     if let Some(replaced) = replaced_block(input, *child, &style) {
                         flush_anonymous(
                             input,
@@ -299,8 +616,31 @@ fn collect_container(
                 }
                 match display_of(&style) {
                     DisplayClass::None => {}
+                    // An inline element with a block in it: what's before,
+                    // the block, and what's after, each in its style.
+                    DisplayClass::Inline if is_block => {
+                        let rise = rise + crate::text_style::rise_px(&style, inherited_style, None);
+                        push_generated(pending_inline, input, *child, PseudoElement::Before);
+                        collect_container(
+                            input,
+                            *child,
+                            &style,
+                            rise,
+                            children,
+                            pending_inline,
+                            anon_node,
+                        );
+                        push_generated(pending_inline, input, *child, PseudoElement::After);
+                    }
                     DisplayClass::Inline => {
-                        collect_inline_element(input, *child, style, pending_inline);
+                        collect_inline_element(
+                            input,
+                            *child,
+                            inherited_style,
+                            style,
+                            rise,
+                            pending_inline,
+                        );
                     }
                     DisplayClass::Block | DisplayClass::ListItem => {
                         flush_anonymous(
@@ -342,37 +682,32 @@ fn flush_anonymous(
         frag: FragStyle::default(),
         anonymous: true,
         indent_first: false,
+        marker: None,
         kind: BlockKind::Inline(inline),
     });
 }
 
 /// Collect the inline content of `node` (its children, not itself).
-fn collect_inline(
+pub(crate) fn collect_inline(
     input: &BoxTreeInput,
     node: NodeId,
     style: &ServoArc<ComputedValues>,
+    rise: f32,
     out: &mut InlineContent,
 ) {
     let doc = input.doc;
     for child in &doc.node(node).children {
         match &doc.node(*child).data {
             NodeData::Text(text) => {
-                append_collapsed(
-                    out,
-                    text,
-                    input.locator.get(child).copied().unwrap_or(0),
-                    style.clone(),
-                );
+                let start = input.locator.get(child).copied().unwrap_or(0);
+                crate::text_style::append(out, text, start, style, rise);
             }
             NodeData::Element(_) => {
                 let Some(child_style) = doc.primary_styles(*child) else {
                     continue;
                 };
-                match display_of(&child_style) {
-                    DisplayClass::None => {}
-                    // Block-in-inline is rare in books; v1 flattens it into
-                    // the surrounding inline flow.
-                    _ => collect_inline_element(input, *child, child_style, out),
+                if display_of(&child_style) != DisplayClass::None {
+                    collect_inline_element(input, *child, style, child_style, rise, out);
                 }
             }
             _ => {}
@@ -380,28 +715,39 @@ fn collect_inline(
     }
 }
 
-fn collect_inline_element(
+pub(crate) fn collect_inline_element(
     input: &BoxTreeInput,
     node: NodeId,
+    parent: &ServoArc<ComputedValues>,
     style: ServoArc<ComputedValues>,
+    rise: f32,
     out: &mut InlineContent,
 ) {
+    let offset = input.locator.get(&node).copied().unwrap_or(0);
     if input
         .doc
         .is_html_element(node, &markup5ever::local_name!("br"))
     {
         // Forced line break: encoded as '\n', which cosmic-text treats as a
         // hard line boundary within the buffer.
-        let offset = input.locator.get(&node).copied().unwrap_or(0);
+        out.runs
+            .push(InlineRun::generated("\n".into(), offset, style));
+        return;
+    }
+    if let Some(inset) = inset_of(input, node, &style, parent) {
+        let height = matches!(inset.kind, InsetKind::Image { .. }).then_some(inset.over);
+        let rise = rise + crate::text_style::rise_px(&style, parent, height);
+        // A no-break space, stretched to its width when it's shaped.
         out.runs.push(InlineRun {
-            text: "\n".to_string(),
-            offsets: vec![offset],
-            style,
+            rise,
+            inset: Some(inset),
+            ..InlineRun::generated("\u{A0}".into(), offset, style)
         });
         return;
     }
+    let rise = rise + crate::text_style::rise_px(&style, parent, None);
     push_generated(out, input, node, PseudoElement::Before);
-    collect_inline(input, node, &style, out);
+    collect_inline(input, node, &style, rise, out);
     push_generated(out, input, node, PseudoElement::After);
 }
 
@@ -459,11 +805,7 @@ fn push_generated(
     }
     let offset = input.locator.get(&node).copied().unwrap_or(0);
     let offsets = vec![offset; text.chars().count()];
-    out.runs.push(InlineRun {
-        text,
-        offsets,
-        style,
-    });
+    crate::text_style::push_styled(out, &text, &offsets, &style, 0.0);
 }
 
 /// The quote mark for `open-quote`/`close-quote` at `depth`: from the
@@ -491,93 +833,148 @@ fn quote_mark(style: &ComputedValues, depth: usize, open: bool) -> String {
     }
 }
 
-/// Append a text node's content with CSS `white-space: normal` collapsing
-/// (the collapsible set: space, tab, CR, LF, FF — never NBSP), tracking the
-/// locator offset of every kept char.
-/// Crate-visible alias for the table builder, which lives in a sibling
-/// module but shares the collapsing rules.
-pub(crate) fn append_collapsed_pub(
-    out: &mut InlineContent,
-    text: &str,
-    locator_start: u32,
-    style: ServoArc<ComputedValues>,
-) {
-    append_collapsed(out, text, locator_start, style)
-}
-
-fn append_collapsed(
-    out: &mut InlineContent,
-    text: &str,
-    locator_start: u32,
-    style: ServoArc<ComputedValues>,
-) {
-    let mut run_text = String::new();
-    let mut run_offsets = Vec::new();
-    let mut last_space = out.ends_with_space();
-    for (i, ch) in text.chars().enumerate() {
-        let offset = locator_start + i as u32;
-        if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0C') {
-            if !last_space {
-                run_text.push(' ');
-                run_offsets.push(offset);
-                last_space = true;
-            }
-        } else {
-            run_text.push(ch);
-            run_offsets.push(offset);
-            last_space = false;
-        }
-    }
-    if run_text.is_empty() {
-        return;
-    }
-    out.runs.push(InlineRun {
-        text: run_text,
-        offsets: run_offsets,
-        style,
-    });
-}
-
-/// List markers as leading text runs — the v1 stand-in for real marker
-/// boxes. Numbering: position among list-item siblings for `ol`, bullet
-/// otherwise.
-fn push_marker(
-    inline: &mut InlineContent,
+/// A list item's marker: a bullet, its number, or nothing with
+/// `list-style: none`.
+fn marker_of(
     input: &BoxTreeInput,
     node: NodeId,
     style: &ServoArc<ComputedValues>,
-) {
+) -> Option<Marker> {
+    use style::counter_style::CounterStyle;
+    use style::properties::longhands::list_style_position::computed_value::T as Position;
     let doc = input.doc;
     let parent = doc.node(node).parent;
-    let ordered = parent.is_some_and(|p| doc.is_html_element(p, &markup5ever::local_name!("ol")));
-    let marker = if ordered {
-        let index = parent
-            .map(|p| {
-                doc.node(p)
-                    .children
-                    .iter()
-                    .filter(|c| {
-                        matches!(&doc.node(**c).data, NodeData::Element(_))
-                            && doc
-                                .primary_styles(**c)
-                                .is_some_and(|s| display_of(&s) == DisplayClass::ListItem)
-                    })
-                    .position(|c| *c == node)
-                    .map(|i| i + 1)
-                    .unwrap_or(1)
-            })
-            .unwrap_or(1);
-        format!("{index}. ")
-    } else {
-        "\u{2022} ".to_string()
+    let attr = |id: NodeId, name: &str| match &doc.node(id).data {
+        NodeData::Element(el) => el
+            .attrs
+            .iter()
+            .find(|(q, _)| &*q.local == name)
+            .map(|(_, v)| v.trim().to_string()),
+        _ => None,
     };
+    let ordered = parent.filter(|p| doc.is_html_element(*p, &markup5ever::local_name!("ol")));
+    let list = style.get_list();
+    let kind = match &list.list_style_type.0 {
+        CounterStyle::None => return None,
+        CounterStyle::String(text) => {
+            return Some(marker(
+                text.to_string(),
+                input,
+                node,
+                style,
+                list.list_style_position == Position::Inside,
+            ))
+        }
+        CounterStyle::Name(name) => name.0.to_string(),
+        _ => String::new(),
+    };
+    // `<ol type="a">` is a stylesheet's `lower-alpha`, unless one says more.
+    let kind = match ordered
+        .and_then(|ol| attr(ol, "type"))
+        .filter(|_| kind == "decimal")
+        .as_deref()
+    {
+        Some("a") => "lower-alpha".to_string(),
+        Some("A") => "upper-alpha".to_string(),
+        Some("i") => "lower-roman".to_string(),
+        Some("I") => "upper-roman".to_string(),
+        _ => kind,
+    };
+    let number = || {
+        let mut number = ordered
+            .and_then(|ol| attr(ol, "start")?.parse().ok())
+            .unwrap_or(1);
+        for sibling in parent.iter().flat_map(|p| doc.node(*p).children.iter()) {
+            let is_item = matches!(&doc.node(*sibling).data, NodeData::Element(_))
+                && doc
+                    .primary_styles(*sibling)
+                    .is_some_and(|s| display_of(&s) == DisplayClass::ListItem);
+            if !is_item {
+                continue;
+            }
+            number = attr(*sibling, "value")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(number);
+            if *sibling == node {
+                break;
+            }
+            number += 1;
+        }
+        number
+    };
+    let text = match kind.as_str() {
+        "disc" => "\u{2022}\u{2002}".to_string(),
+        "circle" => "\u{25E6}\u{2002}".to_string(),
+        "square" => "\u{25AA}\u{2002}".to_string(),
+        "decimal-leading-zero" => format!("{:02}.\u{A0}", number()),
+        "lower-alpha" | "lower-latin" => format!("{}.\u{A0}", alphabetic(number())),
+        "upper-alpha" | "upper-latin" => format!("{}.\u{A0}", alphabetic(number()).to_uppercase()),
+        "lower-roman" => format!("{}.\u{A0}", roman(number())),
+        "upper-roman" => format!("{}.\u{A0}", roman(number()).to_uppercase()),
+        _ if ordered.is_some() || kind == "decimal" => format!("{}.\u{A0}", number()),
+        _ => "\u{2022}\u{2002}".to_string(),
+    };
+    Some(marker(
+        text,
+        input,
+        node,
+        style,
+        list.list_style_position == Position::Inside,
+    ))
+}
+
+fn marker(
+    text: String,
+    input: &BoxTreeInput,
+    node: NodeId,
+    style: &ServoArc<ComputedValues>,
+    is_inside: bool,
+) -> Marker {
     let offset = input.locator.get(&node).copied().unwrap_or(0);
-    let offsets = vec![offset; marker.chars().count()];
-    inline.runs.push(InlineRun {
-        text: marker,
-        offsets,
-        style: style.clone(),
-    });
+    let runs = vec![InlineRun::generated(text, offset, style.clone())];
+    Marker {
+        content: InlineContent { runs },
+        is_inside,
+    }
+}
+
+/// 1 is a, 26 z and 27 aa.
+fn alphabetic(mut number: i32) -> String {
+    let mut out = Vec::new();
+    while number > 0 {
+        out.push(b'a' + ((number - 1) % 26) as u8);
+        number = (number - 1) / 26;
+    }
+    out.iter().rev().map(|b| char::from(*b)).collect()
+}
+
+fn roman(mut number: i32) -> String {
+    if !(1..4000).contains(&number) {
+        return number.to_string();
+    }
+    let numerals = [
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ];
+    let mut out = String::new();
+    for (value, numeral) in numerals {
+        while number >= value {
+            out.push_str(numeral);
+            number -= value;
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -620,14 +1017,9 @@ fn replaced_block(
 ) -> Option<BlockBox> {
     let kind = match replaced_kind(input, node)? {
         ReplacedKind::Rule => BlockKind::Rule,
-        ReplacedKind::Image => {
-            let (width, height) = input.images.dims(crate::dom::node_tag(node))?;
-            BlockKind::Image { width, height }
-        }
+        ReplacedKind::Image => BlockKind::Image(natural_size(input, node)?),
         #[cfg(feature = "mathml")]
-        ReplacedKind::Math => BlockKind::Math(Box::new(
-            input.math.get(crate::dom::node_tag(node))?.clone(),
-        )),
+        ReplacedKind::Math => BlockKind::Math(input.math.get(crate::dom::node_tag(node))?.clone()),
     };
     Some(BlockBox {
         node,
@@ -635,6 +1027,7 @@ fn replaced_block(
         frag: input.frag.get(&node).copied().unwrap_or_default(),
         anonymous: false,
         indent_first: false,
+        marker: None,
         kind,
     })
 }

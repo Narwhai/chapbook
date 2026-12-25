@@ -11,8 +11,8 @@ fn epub_highlight_persists_across_sessions() {
         let mut s = open_isolated("epub-highlight", &source);
         s.set_metrics(metrics());
         s.render().expect("page renders");
-        assert!(s.selection_begin(100.0, 70.0));
-        s.selection_drag(400.0, 140.0);
+        assert!(s.selection_begin(100.0, 90.0));
+        s.selection_drag(400.0, 165.0);
         let (start, end) = s.selected_range().expect("non-empty selection");
         let text = s.selected_text().expect("selection carries text");
         let id = s.add_highlight().expect("highlight is stored");
@@ -102,7 +102,7 @@ fn taps_find_highlights_recolor_them_and_list_every_mark() {
         s.set_metrics(metrics());
         s.render().expect("page renders");
 
-        assert!(s.selection_begin(100.0, 70.0), "press must hit the heading");
+        assert!(s.selection_begin(100.0, 90.0), "press must hit the heading");
         s.selection_drag(400.0, 70.0);
         let id = s.add_highlight().expect("highlight is stored");
         s.selection_clear();
@@ -143,7 +143,7 @@ fn taps_find_highlights_recolor_them_and_list_every_mark() {
     );
 
     // Notes and bookmarks are marks too, and all three list together.
-    assert!(s.selection_begin(100.0, 70.0));
+    assert!(s.selection_begin(100.0, 90.0));
     s.selection_drag(300.0, 70.0);
     let note = s.add_note("worth revisiting").expect("note is stored");
     s.selection_clear();

@@ -22,6 +22,10 @@ pub struct FontFace {
     pub sources: Vec<String>,
     /// Container-root path of the stylesheet that declared the rule.
     pub base: String,
+    /// What the rule says it is, whatever its file says: plenty of italics
+    /// call themselves upright.
+    pub is_italic: Option<bool>,
+    pub weight: Option<u16>,
 }
 
 /// Extract every `@font-face` from `(css text, stylesheet container path)`
@@ -54,7 +58,7 @@ pub fn register_font_faces(
             continue;
         }
         for src in &face.sources {
-            if load(&face, src).is_some_and(|data| register_font(fonts, &face.family, data)) {
+            if load(&face, src).is_some_and(|data| register_face(fonts, &face, data)) {
                 break;
             }
         }
@@ -65,6 +69,18 @@ pub fn register_font_faces(
 /// Load font bytes under a CSS family name. Returns `false` when fontdb
 /// rejects the data (corrupt or still-obfuscated font).
 pub fn register_font(fonts: &mut FontSystem, css_family: &str, data: Vec<u8>) -> bool {
+    let face = FontFace {
+        family: css_family.to_string(),
+        sources: Vec::new(),
+        base: String::new(),
+        is_italic: None,
+        weight: None,
+    };
+    register_face(fonts, &face, data)
+}
+
+fn register_face(fonts: &mut FontSystem, face: &FontFace, data: Vec<u8>) -> bool {
+    let css_family = face.family.as_str();
     let db = fonts.db_mut();
     let before: std::collections::HashSet<fontdb::ID> = db.faces().map(|f| f.id).collect();
     db.load_font_data(data);
@@ -81,14 +97,27 @@ pub fn register_font(fonts: &mut FontSystem, css_family: &str, data: Vec<u8>) ->
             .families
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case(css_family));
-        if !has_name {
-            let mut alias = info;
-            alias.families = vec![(
-                css_family.to_string(),
-                fontdb::Language::English_UnitedStates,
-            )];
-            db.push_face_info(alias);
+        let style = match face.is_italic {
+            Some(true) => fontdb::Style::Italic,
+            Some(false) => fontdb::Style::Normal,
+            None => info.style,
+        };
+        let weight = face.weight.map_or(info.weight, fontdb::Weight);
+        if has_name && style == info.style && weight == info.weight {
+            continue;
         }
+        let mut alias = info.clone();
+        (alias.style, alias.weight) = (style, weight);
+        alias.families = vec![(
+            css_family.to_string(),
+            fontdb::Language::English_UnitedStates,
+        )];
+        // Two faces that differ only in what they claim to be would be
+        // chosen between at random.
+        if has_name {
+            db.remove_face(info.id);
+        }
+        db.push_face_info(alias);
     }
     true
 }
@@ -128,6 +157,8 @@ impl<'i> AtRuleParser<'i> for FontFaceSheetParser<'_> {
         if let Some(family) = face.family {
             if !face.sources.is_empty() {
                 self.faces.push(FontFace {
+                    is_italic: face.is_italic,
+                    weight: face.weight,
                     family,
                     sources: face.sources,
                     base: self.base.to_string(),
@@ -166,6 +197,8 @@ impl<'i> QualifiedRuleParser<'i> for FontFaceSheetParser<'_> {
 struct FontFaceDecls {
     family: Option<String>,
     sources: Vec<String>,
+    is_italic: Option<bool>,
+    weight: Option<u16>,
 }
 
 struct FontFaceDeclParser<'a> {
@@ -196,6 +229,21 @@ impl<'i> cssparser::DeclarationParser<'i> for FontFaceDeclParser<'_> {
                 }
                 _ => {}
             }
+        } else if name.eq_ignore_ascii_case("font-style") {
+            if let Ok(Token::Ident(style)) = input.next() {
+                self.face.is_italic = Some(!style.eq_ignore_ascii_case("normal"));
+            }
+        } else if name.eq_ignore_ascii_case("font-weight") {
+            let weight = match input.next() {
+                Ok(Token::Ident(w)) if w.eq_ignore_ascii_case("bold") => Some(700),
+                Ok(Token::Ident(w)) if w.eq_ignore_ascii_case("normal") => Some(400),
+                Ok(Token::Number {
+                    int_value: Some(w), ..
+                }) => u16::try_from(*w).ok(),
+                _ => None,
+            };
+            // Two are the ends of what a variable font has.
+            self.face.weight = weight.filter(|_| input.next().is_err());
         } else if name.eq_ignore_ascii_case("src") {
             // Collect url() sources; local(...) and format(...) are skipped.
             loop {

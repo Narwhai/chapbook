@@ -169,7 +169,8 @@ fn margins_discarded_at_page_top() {
         para_of_lines(4, "first"),
         para_of_lines(2, "second")
     );
-    let (layout, _) = layout_html(&html, "p { margin: 30px 0; }", &page_for_lines(4));
+    let css = "p { margin: 30px 0; } p:first-child { margin-top: 0; }";
+    let (layout, _) = layout_html(&html, css, &page_for_lines(4));
     assert_eq!(layout.pages.len(), 2);
     let first_on_page2 = &layout.pages[1].fragments[0];
     assert!(
@@ -753,10 +754,8 @@ fn float_left_image_wraps_text_beside_then_below() {
     assert!(!below.is_empty(), "expected full lines below the float");
     for l in &beside {
         assert!(l.2 <= 520.0 - 110.0 + 0.5, "beside line too wide: {l:?}");
-        assert!(
-            l.1 + 27.0 <= 40.0 + 64.0 + 0.5,
-            "beside line beyond band: {l:?}"
-        );
+        // As in CSS, one that overlaps the float is beside it, all of it or not.
+        assert!(l.1 < 40.0 + 64.0, "beside line beyond band: {l:?}");
     }
     // Every below-line starts after the band expires.
     for l in &below {
@@ -1419,4 +1418,218 @@ fn multi_line_selection_covers_each_line() {
     assert_eq!(all.len(), 3);
     let rects = page.rects_for_range(all[0] + 2, all[2] + 2);
     assert_eq!(rects.len(), 3, "one rect per touched line: {rects:?}");
+}
+
+// ---- Text as its style has it ----
+
+fn lines_of(html: &str, css: &str) -> Vec<(chapbook_core::Rect, chapbook_paint::LineFragment)> {
+    let (layout, _) = layout_html(html, css, &page_for_lines(20));
+    layout
+        .pages
+        .iter()
+        .flat_map(|p| p.fragments.iter())
+        .filter_map(|f| match &f.kind {
+            FragmentKind::Line(l) => Some((f.rect, l.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_chapter_starts_as_far_down_as_its_book_wants() {
+    let lines = lines_of(
+        "<html><body><h1>One</h1></body></html>",
+        "h1 { margin-top: 100px; }",
+    );
+    assert_eq!(lines[0].0.origin.y, 140.0);
+}
+
+#[test]
+fn superscripts_are_small_and_raised() {
+    let line = &lines_of(
+        "<html><body><p>N<sup>2</sup>, H<sub>2</sub>O</p></body></html>",
+        "",
+    )[0]
+    .1;
+    let glyphs: Vec<(f32, f32)> = line
+        .runs
+        .iter()
+        .flat_map(|r| r.glyphs.iter().map(|g| (r.font_size, g.y)))
+        .collect();
+    assert_eq!(glyphs[0], (18.0, 0.0));
+    assert!(glyphs[1].0 < 16.0 && glyphs[1].1 == -6.0, "{glyphs:?}");
+    assert!(glyphs[5].0 < 16.0 && glyphs[5].1 > 0.0, "{glyphs:?}");
+}
+
+#[test]
+fn case_white_space_and_small_capitals_follow_the_style() {
+    let of = |style: &str, text: &str| -> Vec<String> {
+        let html = format!("<html><body><p style=\"{style}\">{text}</p></body></html>");
+        lines_of(&html, "")
+            .into_iter()
+            .map(|(_, l)| l.text)
+            .collect()
+    };
+    assert_eq!(of("text-transform: uppercase", "Straße"), ["STRASSE"]);
+    assert_eq!(
+        of(
+            "text-transform: capitalize",
+            "the ma<i>g</i>ic isn\u{2019}t"
+        ),
+        ["The Magic Isn\u{2019}t"]
+    );
+    assert_eq!(of("font-variant: small-caps", "Mr. Ito"), ["MR. ITO"]);
+    assert_eq!(
+        of("white-space: pre", "if x:\n    y()"),
+        ["if x:", "\u{a0}\u{a0}\u{a0}\u{a0}y()"].map(|l| l.replace("if x:", "if\u{a0}x:"))
+    );
+    let small = lines_of(
+        "<html><body><p style=\"font-variant: small-caps\">Ab</p></body></html>",
+        "",
+    );
+    let sizes: Vec<f32> = small[0].1.runs.iter().map(|r| r.font_size).collect();
+    assert!(sizes.len() == 2 && sizes[1] < sizes[0], "{sizes:?}");
+}
+
+#[test]
+fn list_items_are_marked_beside_their_text() {
+    let html = "<html><body><ol start=\"9\"><li>nine</li><li><p>ten</p></li></ol>\
+        <ul style=\"list-style: none\"><li>plain</li></ul><ol type=\"i\"><li>one</li></ol></body></html>";
+    let lines = lines_of(html, "ol, ul { padding-left: 45px; } li p { margin: 0; }");
+    let texts: Vec<&str> = lines.iter().map(|(_, l)| l.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        ["9.\u{a0}nine", "10.\u{a0}ten", "plain", "i.\u{a0}one"]
+    );
+    // The text starts at one place, and the longer number further out.
+    assert!(lines[1].0.origin.x < lines[0].0.origin.x && lines[0].0.origin.x < 85.0);
+    assert_eq!(lines[2].0.origin.x, 85.0);
+}
+
+#[test]
+fn a_hanging_indent_puts_the_first_line_further_out() {
+    let html = format!("<html><body><p>{}</p></body></html>", "word ".repeat(40));
+    let lines = lines_of(&html, "p { margin-left: 50px; text-indent: -30px; }");
+    assert_eq!((lines[0].0.origin.x, lines[1].0.origin.x), (60.0, 90.0));
+}
+
+#[test]
+fn a_dropped_initial_has_lines_beside_it() {
+    let words = "word ".repeat(80);
+    let by_element =
+        format!("<html><body><p><span class=\"cap\">O</span>{words}</p></body></html>");
+    let by_pseudo = format!("<html><body><p class=\"first\">\u{201c}O{words}</p></body></html>");
+    let cap = "float: left; font-size: 54px; line-height: 54px;";
+    let css = format!(".cap {{ {cap} }} .first::first-letter {{ {cap} }}");
+    for (html, initial) in [(by_element, "O"), (by_pseudo, "\u{201c}O")] {
+        let lines = lines_of(&html, &css);
+        assert_eq!(lines[0].1.text, initial);
+        let beside = lines[1..]
+            .iter()
+            .take_while(|(r, _)| r.origin.x > 60.0)
+            .count();
+        assert_eq!(beside, 2, "two lines are as tall as it");
+        assert_eq!(lines[1].0.origin.y, lines[0].0.origin.y);
+    }
+}
+
+#[test]
+fn a_float_too_long_for_a_page_breaks_as_other_text_does() {
+    let html = format!(
+        "<html><body><div class=\"f\">{}</div></body></html>",
+        para_of_lines(30, "long")
+    );
+    let (layout, _) = layout_html(&html, ".f { float: left; width: 50%; }", &page_for_lines(8));
+    assert_eq!(line_texts_in_order(&layout).len(), 30, "nothing is cut off");
+}
+
+#[test]
+fn a_block_is_as_wide_as_it_says_and_where_its_margins_put_it() {
+    let html = "<html><body><p>one</p><hr/></body></html>";
+    let css = "p { width: 200px; margin: 0 auto; text-align: right; } \
+        hr { width: 100px; border: 0; border-top: 2px solid; margin: 0 auto; }";
+    let (layout, _) = layout_html(html, css, &page_for_lines(10));
+    let rects: Vec<_> = layout.pages[0].fragments.iter().map(|f| f.rect).collect();
+    let right = rects[0].origin.x + rects[0].size.w;
+    assert!((right - 400.0).abs() < 0.5, "{rects:?}");
+    assert_eq!(
+        (rects[1].origin.x, rects[1].size.w, rects[1].size.h),
+        (250.0, 100.0, 2.0)
+    );
+}
+
+#[test]
+fn an_image_is_as_large_as_its_style_asks_and_stands_in_its_line() {
+    let image = |html: &str, css: &str| {
+        let html = format!("<html><body>{html}</body></html>");
+        let (layout, _) = layout_html_with_image(&html, css, &page_for_lines(12), (400, 200));
+        let fragments = &layout.pages[0].fragments;
+        let found = fragments
+            .iter()
+            .find(|f| matches!(f.kind, FragmentKind::Image { .. }));
+        let lines = fragments
+            .iter()
+            .filter(|f| matches!(f.kind, FragmentKind::Line(_)))
+            .count();
+        (found.expect("the image").rect, lines)
+    };
+    let (rect, _) = image("<p><img src=\"x\"/></p>", "img { width: 50%; }");
+    assert_eq!(
+        (rect.size.w, rect.size.h, rect.origin.x),
+        (260.0, 130.0, 170.0)
+    );
+    // However deep in inline elements it is.
+    let (rect, _) = image(
+        "<p><a href=\"#x\"><span><img src=\"x\"/></span></a></p>",
+        "img { max-height: 100px; }",
+    );
+    assert_eq!((rect.size.w, rect.size.h), (200.0, 100.0));
+    let (rect, lines) = image(
+        "<p>a <b><img src=\"x\"/></b> b</p>",
+        "img { height: 20px; }",
+    );
+    assert_eq!((rect.size.w, rect.size.h, lines), (40.0, 20.0, 1));
+}
+
+#[test]
+fn offsets_lead_to_the_page_their_text_is_on() {
+    // A picture has the first page to itself, and blank lines come after the text.
+    let html = format!(
+        "<html><body><img src=\"x\"/>{}<p>last</p><p><br/><br/></p></body></html>",
+        para_of_lines(14, "words"),
+    );
+    let css = "p { margin: 0; } img { height: 100%; }";
+    let (layout, _) = layout_html_with_image(&html, css, &page_for_lines(6), (300, 300));
+    assert!(layout.char_map.is_sorted(), "{:?}", layout.char_map);
+    assert_eq!((layout.page_of(0), layout.page_of(3)), (0, 1));
+    for (at, page) in layout.pages.iter().enumerate() {
+        for fragment in &page.fragments {
+            let FragmentKind::Line(line) = &fragment.kind else {
+                continue;
+            };
+            if !line.text.is_empty() && line.locator_start > 0 {
+                assert_eq!(layout.page_of(line.locator_start), at, "{}", line.text);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_italic_that_says_it_is_upright_is_still_the_books_italic() {
+    let faces = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fonts");
+    let css = "@font-face { font-family: X; font-style: italic; src: url(CrimsonText-Bold.ttf); }"
+        .to_string();
+    let mut fonts = fonts();
+    let rules = chapbook_layout::extract_font_faces(&[(css, "a.css".into())]);
+    chapbook_layout::register_font_faces(&mut fonts, rules, &mut Default::default(), |_, src| {
+        std::fs::read(faces.join(src)).ok()
+    });
+    let face = fonts
+        .db()
+        .faces()
+        .find(|f| f.families.iter().any(|(name, _)| name == "X"));
+    assert_eq!(
+        face.expect("registered").style,
+        cosmic_text::fontdb::Style::Italic
+    );
 }

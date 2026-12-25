@@ -117,9 +117,16 @@ fn format_of_path(path: &Path) -> Format {
         head.truncate(read);
         Format::sniff(&head)
     });
-    sniffed
-        .or_else(|| Format::from_extension(path))
-        .unwrap_or(Format::Epub)
+    let named = Format::from_extension(path);
+    match (sniffed, named) {
+        // A zip is a comic only for want of a better answer. Plenty of EPUBs
+        // don't put `mimetype` first, or compress it, and their name knows.
+        // Comics are named wrong too, so it has to open as one.
+        (Some(Format::Cbz), Some(Format::Epub)) if chapbook_epub::Book::open(path).is_ok() => {
+            Format::Epub
+        }
+        _ => sniffed.or(named).unwrap_or(Format::Epub),
+    }
 }
 
 /// Honour a format the host stated; sniff only when it said `Guess`.
@@ -671,13 +678,13 @@ impl Session {
             #[cfg(feature = "library")]
             same_edition,
             empty_images: ImageStore::default(),
+            marks: Vec::new(),
             pending: FrameIntent::default(),
             pending_damage: PendingDamage::default(),
             painted_selection: None,
             pixel_format: PixelFormat::default(),
             back_stack: Vec::new(),
             pending_anchor: None,
-            #[cfg(feature = "library")]
             char_counts: std::cell::OnceCell::new(),
             unit_text_cache: std::cell::RefCell::new(None),
         })

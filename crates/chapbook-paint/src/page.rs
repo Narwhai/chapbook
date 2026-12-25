@@ -95,6 +95,8 @@ pub struct GlyphRun {
     /// OpenType weight (rasterizer cache key component for variable fonts
     /// and synthetic bolding).
     pub font_weight: u16,
+    /// Leaned over by the renderer: italic text in a family without italics.
+    pub slanted: bool,
     pub color: Rgba,
     pub glyphs: Vec<Glyph>,
 }

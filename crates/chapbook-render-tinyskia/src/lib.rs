@@ -58,10 +58,15 @@ impl Renderer {
                     font,
                     font_size,
                     font_weight,
+                    slanted,
                     color,
                     origin,
                     glyphs,
                 } => {
+                    let flags = match slanted {
+                        true => CacheKeyFlags::FAKE_ITALIC,
+                        false => CacheKeyFlags::empty(),
+                    };
                     for glyph in glyphs {
                         let px = (origin.x + glyph.x) * scale;
                         // Baselines snap to whole device pixels, as text
@@ -81,7 +86,7 @@ impl Renderer {
                             font_size * scale,
                             (px, py),
                             cosmic_text::fontdb::Weight(*font_weight),
-                            CacheKeyFlags::empty(),
+                            flags,
                         );
                         self.blend_glyph(fonts, key, xi, yi, *color, pixmap);
                     }

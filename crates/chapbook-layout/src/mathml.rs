@@ -29,6 +29,7 @@
 //!   STIX Two Math precisely so this is rare).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use cosmic_text::{fontdb, FontSystem};
 use formulary::{Item, LayoutOptions, MathFont};
@@ -37,14 +38,14 @@ use crate::dom::{node_tag, Document};
 
 /// Formulas laid out and ready to lower, keyed by node tag.
 #[derive(Default)]
-pub(crate) struct MathStore(HashMap<u64, PreparedMath>);
+pub(crate) struct MathStore(HashMap<u64, Arc<PreparedMath>>);
 
 impl MathStore {
     pub(crate) fn contains(&self, tag: u64) -> bool {
         self.0.contains_key(&tag)
     }
 
-    pub(crate) fn get(&self, tag: u64) -> Option<&PreparedMath> {
+    pub(crate) fn get(&self, tag: u64) -> Option<&Arc<PreparedMath>> {
         self.0.get(&tag)
     }
 }
@@ -64,6 +65,9 @@ pub(crate) struct PreparedMath {
     /// Locator-text offset of the formula (every glyph repeats it, so
     /// selection treats the formula as atomic).
     pub locator: u32,
+    /// `display="block"`. The others stand in their line, unless there's
+    /// nothing else in it.
+    pub is_block: bool,
 }
 
 /// Lay out every renderable captured `<math>` in the document. Runs per
@@ -75,10 +79,7 @@ pub(crate) fn prepare(
     locator: &HashMap<crate::dom::NodeId, u32>,
 ) -> MathStore {
     let mut store = MathStore::default();
-    let candidates: Vec<_> = doc
-        .math_sources()
-        .filter(|(_, source)| source.block)
-        .collect();
+    let candidates: Vec<_> = doc.math_sources().collect();
     if candidates.is_empty() {
         return store;
     }
@@ -90,6 +91,7 @@ pub(crate) fn prepare(
         font_size: f32,
         text: String,
         locator: u32,
+        is_block: bool,
     }
     let mut screened = Vec::new();
     for (id, source) in candidates {
@@ -124,6 +126,7 @@ pub(crate) fn prepare(
             font_size: crate::style_to_attrs::font_size_px(&style),
             text: source.alttext.clone().unwrap_or_default(),
             locator: locator.get(&id).copied().unwrap_or(0),
+            is_block: source.block,
         });
     }
     if screened.is_empty() {
@@ -162,7 +165,7 @@ pub(crate) fn prepare(
             }
             out.push((
                 c.tag,
-                PreparedMath {
+                Arc::new(PreparedMath {
                     font: font_id,
                     width: laid.width,
                     ascent: laid.ascent,
@@ -170,7 +173,8 @@ pub(crate) fn prepare(
                     items: laid.items,
                     text: c.text,
                     locator: c.locator,
-                },
+                    is_block: c.is_block,
+                }),
             ));
         }
         Some(out)

@@ -209,6 +209,7 @@ pub fn build_scene(
                 font,
                 font_size,
                 font_weight: _,
+                slanted,
                 color,
                 origin,
                 glyphs,
@@ -224,6 +225,8 @@ pub fn build_scene(
                     .font_size(*font_size)
                     .brush(peniko_color(*color))
                     .transform(run)
+                    // As far as swash leans one.
+                    .glyph_transform(slanted.then(|| Affine::skew(-14f64.to_radians().tan(), 0.0)))
                     .draw(
                         Fill::NonZero,
                         glyphs.iter().map(|g| Glyph {

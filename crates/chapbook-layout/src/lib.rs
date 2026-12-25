@@ -18,8 +18,8 @@
 //! relayout via [`ChapterLayout::page_of`].
 //!
 //! Gaps, documented in the module that owns each (all in `crate::boxtree`):
-//! `counter()`/`counters()` and images in generated `content`, and
-//! shrink-to-fit non-replaced floats, which stay in flow.
+//! `counter()`/`counters()` and images in generated `content`, borders and
+//! backgrounds on inline elements, and `position`.
 
 mod boxtree;
 pub mod cascade;
@@ -34,6 +34,7 @@ mod style_to_attrs;
 #[cfg(feature = "svg")]
 mod svg;
 mod table;
+mod text_style;
 mod webfonts;
 
 use std::collections::HashMap;
@@ -85,7 +86,9 @@ impl ChapterLayout {
 }
 
 fn page_of(char_map: &[u32], char_offset: u32) -> usize {
-    if char_map.is_empty() {
+    // The start is the first page, also when it's a picture and the text
+    // that starts there comes after it.
+    if char_map.is_empty() || char_offset == 0 {
         return 0;
     }
     char_map

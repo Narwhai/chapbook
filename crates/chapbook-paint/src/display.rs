@@ -50,6 +50,8 @@ pub enum DisplayOp {
         font: cosmic_text::fontdb::ID,
         font_size: f32,
         font_weight: u16,
+        /// Leaned over: italic text in a family without italics.
+        slanted: bool,
         color: Rgba,
         origin: Point,
         glyphs: Vec<Glyph>,
@@ -185,6 +187,7 @@ pub fn build_display_list(page: &Page, background: Rgba, selections: &[Selection
                         font: run.font,
                         font_size: run.font_size,
                         font_weight: run.font_weight,
+                        slanted: run.slanted,
                         color: run.color,
                         origin,
                         glyphs: run.glyphs.clone(),
