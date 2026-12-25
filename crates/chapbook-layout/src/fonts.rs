@@ -59,11 +59,23 @@ pub fn build_font_system(source: &FontSource) -> Result<(FontSystem, FontReport)
         fantasy,
     }) = &generics
     {
-        db.set_serif_family(serif);
-        db.set_sans_serif_family(sans_serif);
-        db.set_monospace_family(monospace);
-        db.set_cursive_family(cursive);
-        db.set_fantasy_family(fantasy);
+        // The first of a list that's there: no family is on every machine.
+        let installed: std::collections::HashSet<String> = db
+            .faces()
+            .flat_map(|f| f.families.iter().map(|(name, _)| name.clone()))
+            .collect();
+        let first = |names: &str| -> String {
+            let mut names = names.split(',').map(str::trim);
+            let usual = names.clone().next().unwrap_or_default().to_string();
+            names
+                .find(|name| installed.contains(*name))
+                .map_or(usual, str::to_string)
+        };
+        db.set_serif_family(first(serif));
+        db.set_sans_serif_family(first(sans_serif));
+        db.set_monospace_family(first(monospace));
+        db.set_cursive_family(first(cursive));
+        db.set_fantasy_family(first(fantasy));
     }
 
     let report = FontReport {
@@ -298,6 +310,21 @@ mod tests {
 
     fn fixture_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fonts")
+    }
+
+    #[test]
+    fn a_generic_is_the_first_of_its_names_that_is_there() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/fonts");
+        let mut source = FontSource::embedded(dir, "Crimson Text");
+        source.generics = Generics::Explicit(GenericFamilies::all(
+            "Nowhere Serif, Crimson Text, Elsewhere",
+        ));
+        let (fonts, report) = build_font_system(&source).unwrap();
+        assert_eq!(
+            fonts.db().family_name(&fontdb::Family::Serif),
+            "Crimson Text"
+        );
+        assert!(report.unresolved_generics.is_empty());
     }
 
     #[test]

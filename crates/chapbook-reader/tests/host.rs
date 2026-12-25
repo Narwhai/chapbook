@@ -107,3 +107,19 @@ fn what_comes_next_is_laid_out_ahead() {
     }
     assert!(!s.prepare(s.spine_len()));
 }
+
+#[test]
+fn a_book_can_be_read_without_its_own_styles() {
+    let mut s = open_isolated("host-styles", &fixture("epub/illustrated.epub"));
+    s.set_metrics(metrics());
+    let own = s.render().unwrap();
+    let settings = ReadingSettings {
+        publisher_styles: false,
+        ..ReadingSettings::default()
+    };
+    s.set_settings(settings, SettingsScope::Global);
+    assert!(
+        s.render().unwrap().data() != own.data(),
+        "its boxes and colors are gone"
+    );
+}

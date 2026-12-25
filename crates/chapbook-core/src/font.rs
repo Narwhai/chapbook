@@ -156,7 +156,8 @@ pub enum Generics {
     Explicit(GenericFamilies),
 }
 
-/// The five CSS generic family names.
+/// The five CSS generic family names. Each can be several, with commas
+/// between them: the first that's there is used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenericFamilies {
     pub serif: String,

@@ -269,7 +269,10 @@ impl Session {
             epub.resource(&href, img_href).ok().map(|r| r.data)
         });
 
-        let sheets: Vec<String> = css.iter().map(|(text, _)| text.clone()).collect();
+        let sheets: Vec<String> = match self.settings.publisher_styles {
+            true => css.iter().map(|(text, _)| text.clone()).collect(),
+            false => Vec::new(),
+        };
         // NOT kept across chapters, although StyleEngine is built for it
         // (`set_author_sheets` swaps sheets in place): stylo's `Device`
         // owns a `Box<dyn FontMetricsProvider>` without a `Send` bound, so
